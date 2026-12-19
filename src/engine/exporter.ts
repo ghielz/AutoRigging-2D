@@ -1076,30 +1076,34 @@ export async function exportAnimationToHtmlRuntime(
       g.addColorStop(1, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0)');
       fx.fillStyle = g; fx.beginPath(); fx.arc(0,0,1,0,Math.PI*2); fx.fill(); fx.restore();
     }
-    const op = Math.max(0, Math.min(1, vs.openness)), lw = Math.max(1.4, L*0.017*ms);
+    const op = Math.max(0, Math.min(1, vs.openness)), lw = Math.max(1.2, L*0.013*ms);
     const ol = '#4A2525', cv = '#6B212A', tg = '#EA7B8B', th = '#FFFDF9';
+    fx.lineJoin = 'round'; fx.lineCap = 'round';
     if (vs.viseme === 'closed' || op < 0.08) {
       const w = L*0.072*ms, c = (DATA.clip.expression==='sad'||DATA.clip.expression==='angry') ? -L*0.016*ms : L*0.024*ms;
-      fx.strokeStyle = ol; fx.lineWidth = lw*1.1; fx.lineCap = 'round';
+      fx.strokeStyle = ol; fx.lineWidth = lw*1.15;
       fx.beginPath(); fx.moveTo(-w,0); fx.quadraticCurveTo(0,c,w,0); fx.stroke();
     } else if (vs.viseme === 'A' || vs.viseme === 'E') {
       const w = L*((vs.viseme==='A'?0.082:0.088)+0.016*op)*ms, h = L*((vs.viseme==='A'?0.048:0.036)+(vs.viseme==='A'?0.042:0.03)*op)*ms;
-      fx.beginPath(); fx.moveTo(-w,-h*0.35); fx.quadraticCurveTo(0,-h*0.55,w,-h*0.35); fx.quadraticCurveTo(w*0.82,h*0.92,0,h*0.92); fx.quadraticCurveTo(-w*0.82,h*0.92,-w,-h*0.35); fx.closePath();
-      fx.save(); fx.fillStyle = cv; fx.fill(); fx.clip();
-      fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,h*0.8,w*0.7,h*0.52,0,0,Math.PI*2); fx.fill();
-      fx.fillStyle = th; fx.fillRect(-w,-h*0.55,w*2,h*0.44); fx.restore();
-      fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke();
+      const mp = new Path2D();
+      mp.moveTo(-w,-h*0.35); mp.quadraticCurveTo(0,-h*0.5,w,-h*0.35); mp.quadraticCurveTo(w*0.82,h*0.92,0,h*0.92); mp.quadraticCurveTo(-w*0.82,h*0.92,-w,-h*0.35); mp.closePath();
+      fx.save(); fx.fillStyle = cv; fx.fill(mp); fx.clip(mp);
+      fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,h*0.8,w*0.7,h*0.5,0,0,Math.PI*2); fx.fill();
+      fx.fillStyle = th; fx.fillRect(-w,-h*0.55,w*2,h*0.42); fx.restore();
+      fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke(mp);
     } else if (vs.viseme === 'I') {
       const w = L*(0.095+0.015*op)*ms, h = L*(0.025+0.026*op)*ms;
-      fx.beginPath(); fx.moveTo(-w,-h*0.25); fx.quadraticCurveTo(0,-h*0.45,w,-h*0.25); fx.quadraticCurveTo(w*0.68,h*0.92,0,h*0.92); fx.quadraticCurveTo(-w*0.68,h*0.92,-w,-h*0.25); fx.closePath();
-      fx.save(); fx.fillStyle = th; fx.fill(); fx.clip(); fx.fillStyle = cv; fx.fillRect(-w,h*0.38,w*2,h); fx.restore();
-      fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke();
+      const mp = new Path2D();
+      mp.moveTo(-w,-h*0.25); mp.quadraticCurveTo(0,-h*0.45,w,-h*0.25); mp.quadraticCurveTo(w*0.68,h*0.92,0,h*0.92); mp.quadraticCurveTo(-w*0.68,h*0.92,-w,-h*0.25); mp.closePath();
+      fx.save(); fx.fillStyle = th; fx.fill(mp); fx.clip(mp); fx.fillStyle = cv; fx.fillRect(-w,h*0.38,w*2,h); fx.restore();
+      fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke(mp);
     } else {
       const rx = L*((vs.viseme==='O'?0.044:0.032)+0.015*op)*ms, ry = L*((vs.viseme==='O'?0.052:0.032)+0.02*op)*ms;
-      fx.beginPath(); fx.ellipse(0,ry*0.12,rx,ry,0,0,Math.PI*2);
-      fx.save(); fx.fillStyle = cv; fx.fill(); fx.clip();
-      if (vs.viseme === 'O') { fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,ry*0.85,rx*0.78,ry*0.55,0,0,Math.PI*2); fx.fill(); }
-      fx.restore(); fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke();
+      const mp = new Path2D();
+      mp.ellipse(0,ry*0.08,rx,ry,0,0,Math.PI*2);
+      fx.save(); fx.fillStyle = cv; fx.fill(mp); fx.clip(mp);
+      if (vs.viseme === 'O') { fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,ry*0.82,rx*0.76,ry*0.52,0,0,Math.PI*2); fx.fill(); }
+      fx.restore(); fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke(mp);
     }
     fx.restore();
   }

@@ -402,13 +402,15 @@ export function drawLipSyncMouth(
     ctx.restore();
   }
 
-  // 2. Render expressive chibi viseme shape
+  // 2. Render expressive chibi viseme shape using Path2D so inner tongue/teeth never overwrite the mouth outline path
   const op = Math.max(0, Math.min(1, openness));
   const outlineCol = '#4A2525';
   const cavityCol = '#6B212A';
   const tongueCol = '#EA7B8B';
   const teethCol = '#FFFDF9';
-  const lineW = Math.max(1.4, L * 0.017 * ms);
+  const lineW = Math.max(1.2, L * 0.013 * ms);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
 
   if (viseme === 'closed' || op < 0.08) {
     const w = L * 0.072 * ms;
@@ -417,8 +419,7 @@ export function drawLipSyncMouth(
         ? -L * 0.016 * ms
         : L * 0.024 * ms;
     ctx.strokeStyle = outlineCol;
-    ctx.lineWidth = lineW * 1.1;
-    ctx.lineCap = 'round';
+    ctx.lineWidth = lineW * 1.15;
     ctx.beginPath();
     ctx.moveTo(-w, 0);
     ctx.quadraticCurveTo(0, curve, w, 0);
@@ -426,105 +427,108 @@ export function drawLipSyncMouth(
   } else if (viseme === 'A') {
     const w = L * (0.082 + 0.018 * op) * ms;
     const h = L * (0.048 + 0.042 * op) * ms;
-    ctx.beginPath();
-    ctx.moveTo(-w, -h * 0.35);
-    ctx.quadraticCurveTo(0, -h * 0.55, w, -h * 0.35);
-    ctx.quadraticCurveTo(w * 0.85, h * 0.95, 0, h * 0.95);
-    ctx.quadraticCurveTo(-w * 0.85, h * 0.95, -w, -h * 0.35);
-    ctx.closePath();
+    const mouthPath = new Path2D();
+    mouthPath.moveTo(-w, -h * 0.35);
+    mouthPath.quadraticCurveTo(0, -h * 0.52, w, -h * 0.35);
+    mouthPath.quadraticCurveTo(w * 0.85, h * 0.95, 0, h * 0.95);
+    mouthPath.quadraticCurveTo(-w * 0.85, h * 0.95, -w, -h * 0.35);
+    mouthPath.closePath();
 
     ctx.save();
     ctx.fillStyle = cavityCol;
-    ctx.fill();
-    ctx.clip();
+    ctx.fill(mouthPath);
+    ctx.clip(mouthPath);
 
     // Soft pink tongue at bottom
     ctx.fillStyle = tongueCol;
     ctx.beginPath();
-    ctx.ellipse(0, h * 0.82, w * 0.72, h * 0.56, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, h * 0.82, w * 0.72, h * 0.54, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Clean upper teeth strip
     ctx.fillStyle = teethCol;
-    ctx.fillRect(-w, -h * 0.55, w * 2, h * 0.42);
+    ctx.fillRect(-w, -h * 0.55, w * 2, h * 0.40);
     ctx.restore();
 
     ctx.strokeStyle = outlineCol;
     ctx.lineWidth = lineW;
-    ctx.stroke();
+    ctx.stroke(mouthPath);
   } else if (viseme === 'I') {
     const w = L * (0.095 + 0.015 * op) * ms;
     const h = L * (0.025 + 0.026 * op) * ms;
-    ctx.beginPath();
-    ctx.moveTo(-w, -h * 0.25);
-    ctx.quadraticCurveTo(0, -h * 0.45, w, -h * 0.25);
-    ctx.quadraticCurveTo(w * 0.68, h * 0.92, 0, h * 0.92);
-    ctx.quadraticCurveTo(-w * 0.68, h * 0.92, -w, -h * 0.25);
-    ctx.closePath();
+    const mouthPath = new Path2D();
+    mouthPath.moveTo(-w, -h * 0.25);
+    mouthPath.quadraticCurveTo(0, -h * 0.45, w, -h * 0.25);
+    mouthPath.quadraticCurveTo(w * 0.68, h * 0.92, 0, h * 0.92);
+    mouthPath.quadraticCurveTo(-w * 0.68, h * 0.92, -w, -h * 0.25);
+    mouthPath.closePath();
 
     ctx.save();
     ctx.fillStyle = teethCol;
-    ctx.fill();
-    ctx.clip();
+    ctx.fill(mouthPath);
+    ctx.clip(mouthPath);
     ctx.fillStyle = cavityCol;
     ctx.fillRect(-w, h * 0.38, w * 2, h);
     ctx.restore();
 
     ctx.strokeStyle = outlineCol;
     ctx.lineWidth = lineW;
-    ctx.stroke();
+    ctx.stroke(mouthPath);
   } else if (viseme === 'E') {
     const w = L * (0.088 + 0.014 * op) * ms;
     const h = L * (0.036 + 0.030 * op) * ms;
-    ctx.beginPath();
-    ctx.moveTo(-w, -h * 0.3);
-    ctx.quadraticCurveTo(0, -h * 0.5, w, -h * 0.3);
-    ctx.quadraticCurveTo(w * 0.78, h * 0.88, 0, h * 0.88);
-    ctx.quadraticCurveTo(-w * 0.78, h * 0.88, -w, -h * 0.3);
-    ctx.closePath();
+    const mouthPath = new Path2D();
+    mouthPath.moveTo(-w, -h * 0.3);
+    mouthPath.quadraticCurveTo(0, -h * 0.48, w, -h * 0.3);
+    mouthPath.quadraticCurveTo(w * 0.78, h * 0.88, 0, h * 0.88);
+    mouthPath.quadraticCurveTo(-w * 0.78, h * 0.88, -w, -h * 0.3);
+    mouthPath.closePath();
 
     ctx.save();
     ctx.fillStyle = cavityCol;
-    ctx.fill();
-    ctx.clip();
+    ctx.fill(mouthPath);
+    ctx.clip(mouthPath);
     ctx.fillStyle = tongueCol;
     ctx.beginPath();
-    ctx.ellipse(0, h * 0.78, w * 0.66, h * 0.48, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, h * 0.78, w * 0.66, h * 0.46, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = teethCol;
-    ctx.fillRect(-w, -h * 0.52, w * 2, h * 0.45);
+    ctx.fillRect(-w, -h * 0.52, w * 2, h * 0.42);
     ctx.restore();
 
     ctx.strokeStyle = outlineCol;
     ctx.lineWidth = lineW;
-    ctx.stroke();
+    ctx.stroke(mouthPath);
   } else if (viseme === 'O') {
     const rx = L * (0.044 + 0.018 * op) * ms;
     const ry = L * (0.052 + 0.026 * op) * ms;
-    ctx.beginPath();
-    ctx.ellipse(0, ry * 0.12, rx, ry, 0, 0, Math.PI * 2);
+    const mouthPath = new Path2D();
+    mouthPath.ellipse(0, ry * 0.08, rx, ry, 0, 0, Math.PI * 2);
+
     ctx.save();
     ctx.fillStyle = cavityCol;
-    ctx.fill();
-    ctx.clip();
+    ctx.fill(mouthPath);
+    ctx.clip(mouthPath);
     ctx.fillStyle = tongueCol;
     ctx.beginPath();
-    ctx.ellipse(0, ry * 0.85, rx * 0.78, ry * 0.55, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, ry * 0.82, rx * 0.76, ry * 0.52, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
+
     ctx.strokeStyle = outlineCol;
     ctx.lineWidth = lineW;
-    ctx.stroke();
+    ctx.stroke(mouthPath);
   } else if (viseme === 'U') {
     const rx = L * (0.032 + 0.012 * op) * ms;
     const ry = L * (0.032 + 0.014 * op) * ms;
-    ctx.beginPath();
-    ctx.ellipse(0, ry * 0.1, rx, ry, 0, 0, Math.PI * 2);
+    const mouthPath = new Path2D();
+    mouthPath.ellipse(0, ry * 0.06, rx, ry, 0, 0, Math.PI * 2);
+
     ctx.fillStyle = cavityCol;
-    ctx.fill();
+    ctx.fill(mouthPath);
     ctx.strokeStyle = outlineCol;
     ctx.lineWidth = lineW;
-    ctx.stroke();
+    ctx.stroke(mouthPath);
   }
 
   ctx.restore();
