@@ -1,0 +1,1182 @@
+import { applyPalette, GIFEncoder, quantize } from 'gifenc';
+import {
+  AnimationClip,
+  Bone,
+  ExportSettings,
+  PoseState,
+  ProcessedImage,
+  RigMesh,
+  SkinningMethod,
+} from '../types/rig';
+import { drawFacialExpression } from './expressionRenderer';
+import { drawLipSyncMouth, evaluateVisemeAtTime } from './lipSync';
+import { BonePhysicsSimulator } from './physics';
+import { computeWorldBones } from './skeleton';
+import { deformMeshVertices } from './skinning';
+import { evaluateClipAtTime } from './timeline';
+import { WebGLMeshRenderer } from './webglRenderer';
+import { buildZipBlob, ZipEntry } from './zipBuilder';
+
+export interface ExportResult {
+  blob: Blob;
+  fileName: string;
+  mimeType: string;
+  extraFiles?: { blob: Blob; fileName: string }[];
+}
+
+export interface ExportContext {
+  image: ProcessedImage;
+  mesh: RigMesh;
+  bones: Bone[];
+  clip: AnimationClip;
+  skinningMethod: SkinningMethod;
+  physicsEnabledGlobal: boolean;
+  audioBuffer?: AudioBuffer | null;
+}
+
+export function getExportDimensions(image: ProcessedImage, scale: number): {
+  width: number;
+  height: number;
+  offsetX: number;
+  offsetY: number;
+  drawScale: number;
+} {
+  const marginX = Math.round(image.bbox.width * 0.24);
+  const marginY = Math.round(image.bbox.height * 0.24);
+  const rawW = Math.max(120, Math.min(image.width + marginX * 2, image.bbox.width + marginX * 2));
+  const rawH = Math.max(120, Math.min(image.height + marginY * 2, image.bbox.height + marginY * 2));
+
+  const width = Math.max(64, Math.round((rawW * scale) / 2) * 2);
+  const height = Math.max(64, Math.round((rawH * scale) / 2) * 2);
+
+  const charCenterX = image.bbox.minX + image.bbox.width * 0.5;
+  const charCenterY = image.bbox.minY + image.bbox.height * 0.5;
+  const drawScale = scale;
+  const offsetX = width * 0.5 - charCenterX * drawScale;
+  const offsetY = height * 0.5 - charCenterY * drawScale;
+
+  return { width, height, offsetX, offsetY, drawScale };
+}
+
+function slugifyClipName(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32) || 'animasi'
+  );
+}
+
+function fillBackground(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  settings: ExportSettings,
+  allowTransparent: boolean
+): void {
+  ctx.clearRect(0, 0, width, height);
+  if (allowTransparent && settings.background === 'transparent') {
+    return;
+  }
+  if (settings.background === 'green') {
+    ctx.fillStyle = '#00B140';
+  } else if (settings.background === 'custom') {
+    ctx.fillStyle = settings.customColor || '#11151E';
+  } else {
+    ctx.fillStyle = '#0B0E14';
+  }
+  ctx.fillRect(0, 0, width, height);
+}
+
+/**
+ * Pre-rolls the spring-physics simulator for 1 loop cycle so exported loops start smoothly.
+ */
+function createWarmedPhysicsSim(ctx: ExportContext, fps: number): BonePhysicsSimulator | null {
+  if (!ctx.physicsEnabledGlobal || !ctx.bones.some((b) => b.physics?.enabled)) {
+    return null;
+  }
+  const sim = new BonePhysicsSimulator();
+  const dt = 1 / Math.max(12, fps);
+  const warmupSteps = Math.max(12, Math.round(Math.min(ctx.clip.duration, 1.2) * fps));
+  for (let i = 0; i < warmupSteps; i++) {
+    const t =
+      (((ctx.clip.duration - (warmupSteps - i) * dt) % ctx.clip.duration) + ctx.clip.duration) %
+      ctx.clip.duration;
+    const basePose = evaluateClipAtTime(ctx.clip, t, ctx.bones);
+    sim.step(ctx.bones, basePose, dt);
+  }
+  return sim;
+}
+
+function evaluatePoseWithOptionalPhysics(
+  ctx: ExportContext,
+  t: number,
+  dt: number,
+  sim: BonePhysicsSimulator | null
+): PoseState {
+  const basePose = evaluateClipAtTime(ctx.clip, t, ctx.bones);
+  return sim ? sim.step(ctx.bones, basePose, dt) : basePose;
+}
+
+function canvasToPngUint8Array(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(async (blob) => {
+      if (!blob) {
+        reject(new Error('Gagal membuat frame PNG.'));
+        return;
+      }
+      const buf = await blob.arrayBuffer();
+      resolve(new Uint8Array(buf));
+    }, 'image/png');
+  });
+}
+
+/**
+ * Exports the animation clip to an animated GIF via gifenc.
+ */
+export async function exportAnimationToGif(
+  ctx: ExportContext,
+  settings: ExportSettings,
+  onProgress: (percent: number) => void
+): Promise<ExportResult> {
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = width;
+  glCanvas.height = height;
+  const renderer = new WebGLMeshRenderer(glCanvas, true);
+  renderer.uploadTexture(ctx.image.processedCanvas);
+
+  const compCanvas = document.createElement('canvas');
+  compCanvas.width = width;
+  compCanvas.height = height;
+  const compCtx = compCanvas.getContext('2d', { willReadFrequently: true })!;
+
+  const fps = Math.max(8, Math.min(30, settings.fps));
+  const totalFrames = Math.max(2, Math.round(ctx.clip.duration * fps));
+  const delayMs = Math.round(1000 / fps);
+  const dt = 1 / fps;
+  const isTransparent = settings.background === 'transparent';
+  const sim = createWarmedPhysicsSim(ctx, fps);
+
+  const gif = GIFEncoder();
+
+  for (let f = 0; f < totalFrames; f++) {
+    const t = (f / totalFrames) * ctx.clip.duration;
+    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dt, sim);
+    const worldBones = computeWorldBones(ctx.bones, pose);
+    const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
+
+    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
+
+    fillBackground(compCtx, width, height, settings, true);
+    compCtx.drawImage(glCanvas, 0, 0);
+    drawFacialExpression(
+      compCtx,
+      worldBones.get('head'),
+      ctx.clip.expression,
+      t / Math.max(0.1, ctx.clip.duration),
+      offsetX,
+      offsetY,
+      drawScale
+    );
+    if (ctx.clip.lipSync?.enabled) {
+      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
+      drawLipSyncMouth(
+        compCtx,
+        worldBones.get('head'),
+        ctx.clip.lipSync,
+        vs.viseme,
+        vs.openness,
+        ctx.clip.expression,
+        offsetX,
+        offsetY,
+        drawScale
+      );
+    }
+
+    const imgData = compCtx.getImageData(0, 0, width, height);
+    const rgba = imgData.data;
+
+    if (isTransparent) {
+      for (let i = 0; i < rgba.length; i += 4) {
+        if (rgba[i + 3] < 90) {
+          rgba[i] = 0;
+          rgba[i + 1] = 0;
+          rgba[i + 2] = 0;
+          rgba[i + 3] = 0;
+        } else {
+          rgba[i + 3] = 255;
+        }
+      }
+      const palette = quantize(rgba, 256, { format: 'rgba4444', oneBitAlpha: true });
+      const index = applyPalette(rgba, palette, 'rgba4444');
+      let transparentIndex = palette.findIndex((c) => c[3] === 0);
+      if (transparentIndex === -1) transparentIndex = 0;
+
+      gif.writeFrame(index, width, height, {
+        palette,
+        delay: delayMs,
+        repeat: 0,
+        transparent: true,
+        transparentIndex,
+        dispose: 2,
+      });
+    } else {
+      const palette = quantize(rgba, 256, { format: 'rgb565' });
+      const index = applyPalette(rgba, palette, 'rgb565');
+      gif.writeFrame(index, width, height, {
+        palette,
+        delay: delayMs,
+        repeat: 0,
+      });
+    }
+
+    onProgress(Math.round(((f + 1) / totalFrames) * 100));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  gif.finish();
+  renderer.dispose();
+
+  const bytes = gif.bytes();
+  const safeBytes = new Uint8Array(bytes.byteLength);
+  safeBytes.set(bytes);
+  const blob = new Blob([safeBytes.buffer], { type: 'image/gif' });
+  const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
+  const clipSlug = slugifyClipName(ctx.clip.name);
+
+  return {
+    blob,
+    fileName: `${baseName}-${clipSlug}.gif`,
+    mimeType: 'image/gif',
+  };
+}
+
+/**
+ * Exports the animation clip to Video (WebM with alpha support / MP4) via MediaRecorder.
+ */
+export async function exportAnimationToVideo(
+  ctx: ExportContext,
+  settings: ExportSettings,
+  onProgress: (percent: number) => void
+): Promise<ExportResult> {
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error('Browser ini tidak mendukung perekaman video MediaRecorder.');
+  }
+
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = width;
+  glCanvas.height = height;
+  const renderer = new WebGLMeshRenderer(glCanvas, true);
+  renderer.uploadTexture(ctx.image.processedCanvas);
+
+  const compCanvas = document.createElement('canvas');
+  compCanvas.width = width;
+  compCanvas.height = height;
+  const compCtx = compCanvas.getContext('2d')!;
+
+  const candidates =
+    settings.format === 'mp4'
+      ? [
+          { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+          { mime: 'video/mp4', ext: 'mp4' },
+          { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+          { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+          { mime: 'video/webm', ext: 'webm' },
+        ]
+      : [
+          { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+          { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+          { mime: 'video/webm', ext: 'webm' },
+          { mime: 'video/mp4', ext: 'mp4' },
+        ];
+
+  const chosen =
+    candidates.find((c) => MediaRecorder.isTypeSupported(c.mime)) ?? {
+      mime: 'video/webm',
+      ext: 'webm',
+    };
+
+  const allowAlpha = chosen.ext === 'webm' && settings.format === 'webm';
+  const fps = Math.max(12, Math.min(60, settings.fps));
+  const videoStream = compCanvas.captureStream(fps);
+  const combinedTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+
+  // Mux uploaded voice audio track into WebM/MP4 if available
+  let audioCtx: AudioContext | null = null;
+  let audioSource: AudioBufferSourceNode | null = null;
+  if (ctx.clip.lipSync?.enabled && ctx.clip.lipSync.source === 'audio' && ctx.audioBuffer) {
+    try {
+      audioCtx = new AudioContext();
+      const dest = audioCtx.createMediaStreamDestination();
+      audioSource = audioCtx.createBufferSource();
+      audioSource.buffer = ctx.audioBuffer;
+      audioSource.connect(dest);
+      combinedTracks.push(...dest.stream.getAudioTracks());
+    } catch {
+      audioCtx = null;
+      audioSource = null;
+    }
+  }
+
+  const stream = new MediaStream(combinedTracks);
+  const recorder = new MediaRecorder(stream, {
+    mimeType: chosen.mime,
+    videoBitsPerSecond: 6_000_000,
+  });
+
+  const chunks: BlobPart[] = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  const recordingDone = new Promise<Blob>((resolve, reject) => {
+    recorder.onstop = () => resolve(new Blob(chunks, { type: chosen.mime }));
+    recorder.onerror = () => reject(new Error('Gagal merekam berkas video.'));
+  });
+
+  const sim = createWarmedPhysicsSim(ctx, fps);
+  let lastPerf = performance.now();
+
+  const drawFrameAt = (t: number, dtSec: number) => {
+    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dtSec, sim);
+    const worldBones = computeWorldBones(ctx.bones, pose);
+    const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
+    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
+    fillBackground(compCtx, width, height, settings, allowAlpha);
+    compCtx.drawImage(glCanvas, 0, 0);
+    drawFacialExpression(
+      compCtx,
+      worldBones.get('head'),
+      ctx.clip.expression,
+      t / Math.max(0.1, ctx.clip.duration),
+      offsetX,
+      offsetY,
+      drawScale
+    );
+    if (ctx.clip.lipSync?.enabled) {
+      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
+      drawLipSyncMouth(
+        compCtx,
+        worldBones.get('head'),
+        ctx.clip.lipSync,
+        vs.viseme,
+        vs.openness,
+        ctx.clip.expression,
+        offsetX,
+        offsetY,
+        drawScale
+      );
+    }
+  };
+
+  drawFrameAt(0, 1 / fps);
+  recorder.start(100);
+  if (audioSource) {
+    try {
+      audioSource.start(0);
+    } catch {
+      // ignore if audio start fails
+    }
+  }
+
+  const totalDurationMs = Math.max(500, ctx.clip.duration * 1000);
+  const startTime = performance.now();
+  lastPerf = startTime;
+
+  await new Promise<void>((resolve) => {
+    const step = (now: number) => {
+      const dtSec = Math.max(0.005, Math.min(0.05, (now - lastPerf) / 1000));
+      lastPerf = now;
+      const elapsed = now - startTime;
+      const progress = Math.min(1, elapsed / totalDurationMs);
+      const t = progress * ctx.clip.duration;
+      drawFrameAt(t, dtSec);
+      onProgress(Math.round(progress * 100));
+
+      if (elapsed < totalDurationMs) {
+        requestAnimationFrame(step);
+      } else {
+        resolve();
+      }
+    };
+    requestAnimationFrame(step);
+  });
+
+  await new Promise((r) => setTimeout(r, 80));
+  recorder.stop();
+  const blob = await recordingDone;
+  if (audioSource) {
+    try {
+      audioSource.stop();
+    } catch {
+      // ignore
+    }
+  }
+  if (audioCtx) {
+    audioCtx.close().catch(() => {});
+  }
+  stream.getTracks().forEach((tr) => tr.stop());
+  videoStream.getTracks().forEach((tr) => tr.stop());
+  renderer.dispose();
+
+  const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
+  const clipSlug = slugifyClipName(ctx.clip.name);
+  return {
+    blob,
+    fileName: `${baseName}-${clipSlug}.${chosen.ext}`,
+    mimeType: chosen.mime,
+  };
+}
+
+/**
+ * Exports all animation frames arranged into a single transparent Sprite Sheet PNG (+ optional JSON metadata).
+ */
+export async function exportAnimationToSpriteSheet(
+  ctx: ExportContext,
+  settings: ExportSettings,
+  onProgress: (percent: number) => void
+): Promise<ExportResult> {
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const fps = Math.max(6, Math.min(30, settings.fps));
+  const totalFrames = Math.max(2, Math.round(ctx.clip.duration * fps));
+  const dt = 1 / fps;
+
+  const cols =
+    settings.spriteColumns > 0
+      ? Math.min(totalFrames, settings.spriteColumns)
+      : Math.ceil(Math.sqrt(totalFrames));
+  const rows = Math.ceil(totalFrames / cols);
+
+  const sheetW = cols * width;
+  const sheetH = rows * height;
+
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = width;
+  glCanvas.height = height;
+  const renderer = new WebGLMeshRenderer(glCanvas, true);
+  renderer.uploadTexture(ctx.image.processedCanvas);
+
+  const frameCanvas = document.createElement('canvas');
+  frameCanvas.width = width;
+  frameCanvas.height = height;
+  const frameCtx = frameCanvas.getContext('2d')!;
+
+  const sheetCanvas = document.createElement('canvas');
+  sheetCanvas.width = sheetW;
+  sheetCanvas.height = sheetH;
+  const sheetCtx = sheetCanvas.getContext('2d')!;
+  fillBackground(sheetCtx, sheetW, sheetH, settings, true);
+
+  const sim = createWarmedPhysicsSim(ctx, fps);
+
+  for (let f = 0; f < totalFrames; f++) {
+    const t = (f / totalFrames) * ctx.clip.duration;
+    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dt, sim);
+    const worldBones = computeWorldBones(ctx.bones, pose);
+    const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
+
+    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
+
+    frameCtx.clearRect(0, 0, width, height);
+    frameCtx.drawImage(glCanvas, 0, 0);
+    drawFacialExpression(
+      frameCtx,
+      worldBones.get('head'),
+      ctx.clip.expression,
+      t / Math.max(0.1, ctx.clip.duration),
+      offsetX,
+      offsetY,
+      drawScale
+    );
+    if (ctx.clip.lipSync?.enabled) {
+      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
+      drawLipSyncMouth(
+        frameCtx,
+        worldBones.get('head'),
+        ctx.clip.lipSync,
+        vs.viseme,
+        vs.openness,
+        ctx.clip.expression,
+        offsetX,
+        offsetY,
+        drawScale
+      );
+    }
+
+    const col = f % cols;
+    const row = Math.floor(f / cols);
+    sheetCtx.drawImage(frameCanvas, col * width, row * height);
+
+    onProgress(Math.round(((f + 1) / totalFrames) * 100));
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  renderer.dispose();
+
+  const pngBytes = await canvasToPngUint8Array(sheetCanvas);
+  const safeBytes = new Uint8Array(pngBytes.byteLength);
+  safeBytes.set(pngBytes);
+  const blob = new Blob([safeBytes.buffer], { type: 'image/png' });
+  const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
+  const clipSlug = slugifyClipName(ctx.clip.name);
+
+  const extraFiles: { blob: Blob; fileName: string }[] = [];
+  if (settings.includeSpriteMeta) {
+    const meta = {
+      image: `${baseName}-${clipSlug}-spritesheet.png`,
+      clipName: ctx.clip.name,
+      expression: ctx.clip.expression,
+      frameWidth: width,
+      frameHeight: height,
+      columns: cols,
+      rows,
+      totalFrames,
+      fps,
+      durationSeconds: ctx.clip.duration,
+      frames: Array.from({ length: totalFrames }, (_, idx) => ({
+        index: idx,
+        x: (idx % cols) * width,
+        y: Math.floor(idx / cols) * height,
+        w: width,
+        h: height,
+        durationMs: Math.round(1000 / fps),
+      })),
+    };
+    extraFiles.push({
+      blob: new Blob([JSON.stringify(meta, null, 2)], { type: 'application/json' }),
+      fileName: `${baseName}-${clipSlug}-spritesheet.json`,
+    });
+  }
+
+  return {
+    blob,
+    fileName: `${baseName}-${clipSlug}-spritesheet.png`,
+    mimeType: 'image/png',
+    extraFiles,
+  };
+}
+
+/**
+ * Exports every frame as individual numbered transparent PNGs bundled in a single .zip archive.
+ */
+export async function exportAnimationToPngSequenceZip(
+  ctx: ExportContext,
+  settings: ExportSettings,
+  onProgress: (percent: number) => void
+): Promise<ExportResult> {
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const fps = Math.max(6, Math.min(30, settings.fps));
+  const totalFrames = Math.max(2, Math.round(ctx.clip.duration * fps));
+  const dt = 1 / fps;
+
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = width;
+  glCanvas.height = height;
+  const renderer = new WebGLMeshRenderer(glCanvas, true);
+  renderer.uploadTexture(ctx.image.processedCanvas);
+
+  const compCanvas = document.createElement('canvas');
+  compCanvas.width = width;
+  compCanvas.height = height;
+  const compCtx = compCanvas.getContext('2d')!;
+
+  const sim = createWarmedPhysicsSim(ctx, fps);
+  const entries: ZipEntry[] = [];
+
+  for (let f = 0; f < totalFrames; f++) {
+    const t = (f / totalFrames) * ctx.clip.duration;
+    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dt, sim);
+    const worldBones = computeWorldBones(ctx.bones, pose);
+    const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
+
+    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
+
+    fillBackground(compCtx, width, height, settings, true);
+    compCtx.drawImage(glCanvas, 0, 0);
+    drawFacialExpression(
+      compCtx,
+      worldBones.get('head'),
+      ctx.clip.expression,
+      t / Math.max(0.1, ctx.clip.duration),
+      offsetX,
+      offsetY,
+      drawScale
+    );
+    if (ctx.clip.lipSync?.enabled) {
+      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
+      drawLipSyncMouth(
+        compCtx,
+        worldBones.get('head'),
+        ctx.clip.lipSync,
+        vs.viseme,
+        vs.openness,
+        ctx.clip.expression,
+        offsetX,
+        offsetY,
+        drawScale
+      );
+    }
+
+    const pngBytes = await canvasToPngUint8Array(compCanvas);
+    const num = String(f + 1).padStart(4, '0');
+    entries.push({
+      name: `frame_${num}.png`,
+      data: pngBytes,
+    });
+
+    onProgress(Math.round(((f + 1) / totalFrames) * 100));
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  renderer.dispose();
+
+  const manifest = {
+    clipName: ctx.clip.name,
+    expression: ctx.clip.expression,
+    frameWidth: width,
+    frameHeight: height,
+    totalFrames,
+    fps,
+    durationSeconds: ctx.clip.duration,
+  };
+  entries.push({
+    name: 'manifest.json',
+    data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+  });
+
+  const zipBlob = buildZipBlob(entries);
+  const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
+  const clipSlug = slugifyClipName(ctx.clip.name);
+
+  return {
+    blob: zipBlob,
+    fileName: `${baseName}-${clipSlug}-png-sequence.zip`,
+    mimeType: 'application/zip',
+  };
+}
+
+/**
+ * Exports a completely self-contained interactive HTML/JS WebGL runtime file
+ * embedding the character PNG, rigged mesh, bones, keyframes, DQS skinning, and facial expressions.
+ */
+export async function exportAnimationToHtmlRuntime(
+  ctx: ExportContext,
+  settings: ExportSettings,
+  onProgress: (percent: number) => void
+): Promise<ExportResult> {
+  onProgress(20);
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const imageDataUrl = ctx.image.processedCanvas.toDataURL('image/png');
+
+  onProgress(55);
+  const runtimePayload = {
+    width,
+    height,
+    offsetX,
+    offsetY,
+    drawScale,
+    background: settings.background,
+    customColor: settings.customColor,
+    skinningMethod: ctx.skinningMethod,
+    imageDataUrl,
+    bones: ctx.bones.map((b) => ({
+      id: b.id,
+      parentId: b.parentId,
+      head: b.head,
+      tail: b.tail,
+    })),
+    mesh: {
+      vertices: ctx.mesh.vertices,
+      triangles: ctx.mesh.triangles,
+      weights: ctx.mesh.weights,
+    },
+    clip: {
+      name: ctx.clip.name,
+      duration: ctx.clip.duration,
+      fps: ctx.clip.fps,
+      expression: ctx.clip.expression,
+      keyframes: ctx.clip.keyframes,
+      lipSync: ctx.clip.lipSync ?? null,
+    },
+  };
+
+  const safeJson = JSON.stringify(runtimePayload).replace(/<\/script/gi, '<\\/script');
+  const escapedTitle = ctx.clip.name.replace(/[<>&"]/g, (ch) =>
+    ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '&' ? '&amp;' : '&quot;'
+  );
+
+  const html = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>${escapedTitle} — KineRig Runtime</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      padding: 20px;
+      background: #0b0e14;
+      color: #f1f5f9;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .stage {
+      position: relative;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #273043;
+      background-image:
+        linear-gradient(45deg, #161b26 25%, transparent 25%),
+        linear-gradient(-45deg, #161b26 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #161b26 75%),
+        linear-gradient(-45deg, transparent 75%, #161b26 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+      background-color: #0f141e;
+    }
+    .stage.bg-dark { background: #0b0e14; }
+    .stage.bg-green { background: #00b140; }
+    .stage.bg-custom { background: ${settings.customColor || '#11151E'}; }
+    canvas { display: block; max-width: 92vw; max-height: 75vh; width: auto; height: auto; }
+    #fx { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      background: #171c28;
+      border: 1px solid #273043;
+      font-size: 12px;
+    }
+    button, select {
+      background: #11151e;
+      color: #f1f5f9;
+      border: 1px solid #273043;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.primary { background: #3b82f6; border-color: #3b82f6; font-weight: 600; }
+    .meta { color: #94a3b8; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div id="stage" class="stage">
+    <canvas id="gl"></canvas>
+    <canvas id="fx"></canvas>
+  </div>
+  <div class="bar">
+    <button id="toggleBtn" class="primary">Jeda</button>
+    <select id="speedSel">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1.0×</option>
+      <option value="1.5">1.5×</option>
+    </select>
+    <select id="bgSel">
+      <option value="transparent">Transparan</option>
+      <option value="dark">Gelap</option>
+      <option value="green">Chroma</option>
+      <option value="custom">Kustom</option>
+    </select>
+    <span class="meta">${escapedTitle}</span>
+  </div>
+  <script>
+  const DATA = ${safeJson};
+  const glCanvas = document.getElementById('gl');
+  const fxCanvas = document.getElementById('fx');
+  const stage = document.getElementById('stage');
+  const toggleBtn = document.getElementById('toggleBtn');
+  const speedSel = document.getElementById('speedSel');
+  const bgSel = document.getElementById('bgSel');
+
+  glCanvas.width = fxCanvas.width = DATA.width;
+  glCanvas.height = fxCanvas.height = DATA.height;
+  bgSel.value = DATA.background || 'transparent';
+
+  function applyBg(mode) {
+    stage.className = 'stage' + (mode === 'transparent' ? '' : ' bg-' + mode);
+  }
+  applyBg(bgSel.value);
+  bgSel.addEventListener('change', () => applyBg(bgSel.value));
+
+  const gl = glCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true });
+  const fx = fxCanvas.getContext('2d');
+
+  const vsSrc = 'attribute vec2 a_pos; attribute vec2 a_uv; uniform vec2 u_res; uniform vec2 u_off; uniform float u_sc; varying vec2 v_uv; void main(){ vec2 s = a_pos * u_sc + u_off; vec2 c = (s / u_res) * 2.0 - 1.0; gl_Position = vec4(c.x, -c.y, 0.0, 1.0); v_uv = a_uv; }';
+  const fsSrc = 'precision mediump float; uniform sampler2D u_tex; varying vec2 v_uv; void main(){ gl_FragColor = texture2D(u_tex, v_uv); }';
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const aPos = gl.getAttribLocation(prog, 'a_pos');
+  const aUv = gl.getAttribLocation(prog, 'a_uv');
+  const uRes = gl.getUniformLocation(prog, 'u_res');
+  const uOff = gl.getUniformLocation(prog, 'u_off');
+  const uSc = gl.getUniformLocation(prog, 'u_sc');
+
+  const posBuf = gl.createBuffer();
+  const uvBuf = gl.createBuffer();
+  const idxBuf = gl.createBuffer();
+
+  const verts = DATA.mesh.vertices;
+  const tris = DATA.mesh.triangles;
+  const weights = DATA.mesh.weights;
+  const uvArr = new Float32Array(verts.length * 2);
+  for (let i = 0; i < verts.length; i++) { uvArr[i*2] = verts[i].u; uvArr[i*2+1] = verts[i].v; }
+  gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, uvArr, gl.STATIC_DRAW);
+
+  const use32 = verts.length > 65535 && gl.getExtension('OES_element_index_uint');
+  const idxArr = use32 ? new Uint32Array(tris) : new Uint16Array(tris);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxArr, gl.STATIC_DRAW);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  function ease(t, type) {
+    if (type === 'linear') return t;
+    if (type === 'bounce') {
+      const n1 = 7.5625, d1 = 2.75;
+      if (t < 1 / d1) return n1 * t * t;
+      if (t < 2 / d1) { const k = t - 1.5 / d1; return n1 * k * k + 0.75; }
+      if (t < 2.5 / d1) { const k = t - 2.25 / d1; return n1 * k * k + 0.9375; }
+      const k = t - 2.625 / d1; return n1 * k * k + 0.984375;
+    }
+    return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  }
+
+  function evalPose(t) {
+    const kfs = DATA.clip.keyframes;
+    if (!kfs.length) return { rootOffset: { x: 0, y: 0 }, rotations: {} };
+    if (t <= kfs[0].time) return kfs[0].pose;
+    if (t >= kfs[kfs.length - 1].time) return kfs[kfs.length - 1].pose;
+    let i = 0;
+    while (i < kfs.length - 2 && t > kfs[i + 1].time) i++;
+    const a = kfs[i], b = kfs[i + 1];
+    const span = Math.max(0.0001, b.time - a.time);
+    const f = ease((t - a.time) / span, b.easing || 'easeInOut');
+    const rotations = {};
+    for (const bone of DATA.bones) {
+      const ra = (a.pose.rotations && a.pose.rotations[bone.id]) || 0;
+      const rb = (b.pose.rotations && b.pose.rotations[bone.id]) || 0;
+      rotations[bone.id] = ra + (rb - ra) * f;
+    }
+    return {
+      rootOffset: {
+        x: a.pose.rootOffset.x + (b.pose.rootOffset.x - a.pose.rootOffset.x) * f,
+        y: a.pose.rootOffset.y + (b.pose.rootOffset.y - a.pose.rootOffset.y) * f
+      },
+      rotations
+    };
+  }
+
+  function computeWorld(pose) {
+    const map = new Map();
+    const byId = new Map(DATA.bones.map(b => [b.id, b]));
+    function solve(b) {
+      if (map.has(b.id)) return map.get(b.id);
+      const dx = b.tail.x - b.head.x, dy = b.tail.y - b.head.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const restAngle = Math.atan2(dy, dx);
+      const localDelta = (pose.rotations && pose.rotations[b.id]) || 0;
+      let head, totalDelta;
+      if (!b.parentId || !byId.has(b.parentId)) {
+        head = { x: b.head.x + pose.rootOffset.x, y: b.head.y + pose.rootOffset.y };
+        totalDelta = localDelta;
+      } else {
+        const p = solve(byId.get(b.parentId));
+        head = {
+          x: p.m00 * b.head.x + p.m01 * b.head.y + p.m02,
+          y: p.m10 * b.head.x + p.m11 * b.head.y + p.m12
+        };
+        totalDelta = p.totalDeltaAngle + localDelta;
+      }
+      const worldAngle = restAngle + totalDelta;
+      const tail = { x: head.x + Math.cos(worldAngle) * len, y: head.y + Math.sin(worldAngle) * len };
+      const c = Math.cos(totalDelta), s = Math.sin(totalDelta);
+      const m02 = head.x - (c * b.head.x - s * b.head.y);
+      const m12 = head.y - (s * b.head.x + c * b.head.y);
+      const out = { id: b.id, head, tail, worldAngle, totalDeltaAngle: totalDelta, length: len, m00: c, m01: -s, m02, m10: s, m11: c, m12 };
+      map.set(b.id, out);
+      return out;
+    }
+    for (const b of DATA.bones) solve(b);
+    return map;
+  }
+
+  const deformed = new Float32Array(verts.length * 2);
+  function deform(worldMap) {
+    const list = DATA.bones.map(b => worldMap.get(b.id));
+    const useDqs = DATA.skinningMethod === 'dqs';
+    const dqs = useDqs ? list.map(wb => {
+      if (!wb) return { rW: 1, rZ: 0, dW: 0, dZ: 0 };
+      const half = wb.totalDeltaAngle * 0.5;
+      const rW = Math.cos(half), rZ = Math.sin(half);
+      return { rW, rZ, dW: 0.5 * (wb.m02 * rW + wb.m12 * rZ), dZ: 0.5 * (wb.m12 * rW - wb.m02 * rZ) };
+    }) : null;
+    for (let i = 0; i < verts.length; i++) {
+      const v = verts[i], vw = weights[i];
+      if (!vw || !vw.length) { deformed[i*2] = v.x; deformed[i*2+1] = v.y; continue; }
+      if (useDqs) {
+        let rW = 0, rZ = 0, dW = 0, dZ = 0, refW = 0, refZ = 0, hasRef = false;
+        for (let k = 0; k < vw.length; k++) {
+          const w = vw[k].weight, dq = dqs[vw[k].boneIndex];
+          if (!dq || w <= 0) continue;
+          let sign = 1;
+          if (!hasRef) { refW = dq.rW; refZ = dq.rZ; hasRef = true; }
+          else if (refW * dq.rW + refZ * dq.rZ < 0) sign = -1;
+          rW += sign * w * dq.rW; rZ += sign * w * dq.rZ;
+          dW += sign * w * dq.dW; dZ += sign * w * dq.dZ;
+        }
+        const n = Math.hypot(rW, rZ);
+        if (n < 1e-6) { deformed[i*2] = v.x; deformed[i*2+1] = v.y; continue; }
+        rW /= n; rZ /= n; dW /= n; dZ /= n;
+        const c = rW * rW - rZ * rZ, s = 2 * rW * rZ;
+        const tx = 2 * (dW * rW - dZ * rZ), ty = 2 * (dW * rZ + dZ * rW);
+        deformed[i*2] = c * v.x - s * v.y + tx;
+        deformed[i*2+1] = s * v.x + c * v.y + ty;
+      } else {
+        let nx = 0, ny = 0, tw = 0;
+        for (let k = 0; k < vw.length; k++) {
+          const wb = list[vw[k].boneIndex], w = vw[k].weight;
+          if (!wb) continue;
+          nx += (wb.m00 * v.x + wb.m01 * v.y + wb.m02) * w;
+          ny += (wb.m10 * v.x + wb.m11 * v.y + wb.m12) * w;
+          tw += w;
+        }
+        deformed[i*2] = tw > 0 ? nx / tw : v.x;
+        deformed[i*2+1] = tw > 0 ? ny / tw : v.y;
+      }
+    }
+  }
+
+  function star(c, cx, cy, ro, ri) {
+    c.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const r = i % 2 === 0 ? ro : ri, a = (i * Math.PI) / 4;
+      const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    }
+    c.closePath();
+  }
+
+  function drawExpr(headBone, phase) {
+    fx.clearRect(0, 0, DATA.width, DATA.height);
+    const expr = DATA.clip.expression || 'neutral';
+    if (!headBone || expr === 'neutral') return;
+    const sx = ((headBone.head.x + headBone.tail.x) * 0.5) * DATA.drawScale + DATA.offsetX;
+    const sy = ((headBone.head.y + headBone.tail.y) * 0.5) * DATA.drawScale + DATA.offsetY;
+    const L = Math.max(24, headBone.length * DATA.drawScale);
+    const rot = headBone.worldAngle + Math.PI * 0.5;
+    const pulse = 0.5 + 0.5 * Math.sin(phase * Math.PI * 2);
+    fx.save(); fx.translate(sx, sy); fx.rotate(rot);
+    if (expr === 'happy') {
+      fx.fillStyle = 'rgba(251,113,133,0.34)';
+      fx.beginPath();
+      fx.ellipse(-L*0.27, L*0.14, L*0.16, L*0.09, 0, 0, Math.PI*2);
+      fx.ellipse(L*0.27, L*0.14, L*0.16, L*0.09, 0, 0, Math.PI*2);
+      fx.fill();
+      fx.fillStyle = '#FEF08A'; fx.strokeStyle = 'rgba(245,158,11,0.85)'; fx.lineWidth = Math.max(1, L*0.015);
+      star(fx, -L*0.45, -L*0.18, L*0.11*(0.8+0.35*pulse), L*0.032*(0.8+0.35*pulse)); fx.fill(); fx.stroke();
+      star(fx, L*0.46, -L*0.24, L*0.125*(0.8+0.35*(1-pulse)), L*0.035*(0.8+0.35*(1-pulse))); fx.fill(); fx.stroke();
+    } else if (expr === 'angry') {
+      fx.strokeStyle = '#7F1D1D'; fx.lineWidth = Math.max(2.2, L*0.042); fx.lineCap = 'round';
+      fx.beginPath(); fx.moveTo(-L*0.3,-L*0.16); fx.lineTo(-L*0.07,-L*0.07); fx.moveTo(L*0.3,-L*0.16); fx.lineTo(L*0.07,-L*0.07); fx.stroke();
+      const ax = L*0.38, ay = -L*0.34, s = L*(0.09+0.02*pulse);
+      const vein = (col, w) => {
+        fx.strokeStyle = col; fx.lineWidth = w; fx.beginPath();
+        fx.moveTo(ax-s,ay-s*0.22); fx.quadraticCurveTo(ax-s*0.22,ay-s*0.22,ax-s*0.22,ay-s);
+        fx.moveTo(ax+s,ay-s*0.22); fx.quadraticCurveTo(ax+s*0.22,ay-s*0.22,ax+s*0.22,ay-s);
+        fx.moveTo(ax-s,ay+s*0.22); fx.quadraticCurveTo(ax-s*0.22,ay+s*0.22,ax-s*0.22,ay+s);
+        fx.moveTo(ax+s,ay+s*0.22); fx.quadraticCurveTo(ax+s*0.22,ay+s*0.22,ax+s*0.22,ay+s);
+        fx.stroke();
+      };
+      vein('rgba(255,255,255,0.92)', Math.max(3.5, L*0.055)); vein('#EF4444', Math.max(2, L*0.032));
+    } else if (expr === 'sad') {
+      fx.strokeStyle = '#334155'; fx.lineWidth = Math.max(2, L*0.034); fx.lineCap = 'round';
+      fx.beginPath(); fx.moveTo(-L*0.3,-L*0.09); fx.lineTo(-L*0.09,-L*0.16); fx.moveTo(L*0.3,-L*0.09); fx.lineTo(L*0.09,-L*0.16); fx.stroke();
+      const dy = L*(0.14+0.12*((phase*1.5)%1)), tx = L*0.25, tr = L*0.055;
+      fx.beginPath(); fx.moveTo(tx,dy-tr*1.45); fx.quadraticCurveTo(tx+tr,dy,tx,dy+tr); fx.quadraticCurveTo(tx-tr,dy,tx,dy-tr*1.45); fx.closePath();
+      fx.fillStyle = 'rgba(56,189,248,0.88)'; fx.fill();
+    } else if (expr === 'surprised') {
+      const mr = L*(0.068+0.015*pulse);
+      fx.beginPath(); fx.ellipse(0, L*0.24, mr*0.85, mr*1.15, 0, 0, Math.PI*2);
+      fx.fillStyle = 'rgba(127,29,29,0.82)'; fx.fill();
+      fx.strokeStyle = '#FBBF24'; fx.lineWidth = Math.max(2, L*0.034); fx.lineCap = 'round';
+      const b = 0.88 + 0.22 * pulse;
+      [[-0.46,-0.34,-0.6,-0.46],[-0.5,-0.18,-0.66,-0.22],[0.46,-0.34,0.6,-0.46],[0.5,-0.18,0.66,-0.22]].forEach(([x1,y1,x2,y2])=>{
+        fx.beginPath(); fx.moveTo(x1*L,y1*L); fx.lineTo(x2*L*b,y2*L*b); fx.stroke();
+      });
+    } else if (expr === 'focused') {
+      fx.strokeStyle = 'rgba(248,250,252,0.8)'; fx.lineWidth = Math.max(1.5, L*0.025); fx.lineCap = 'round';
+      const gx = L*0.42, gy = -L*0.22, s = L*(0.07+0.02*pulse);
+      fx.beginPath(); fx.moveTo(gx-s,gy); fx.lineTo(gx+s,gy); fx.moveTo(gx,gy-s); fx.lineTo(gx,gy+s); fx.stroke();
+    }
+    fx.restore();
+  }
+
+  function evalViseme(t) {
+    const ls = DATA.clip.lipSync;
+    if (!ls || !ls.enabled || !ls.visemes || !ls.visemes.length) return { viseme: 'closed', openness: 0 };
+    const k = ls.visemes;
+    if (t <= k[0].time) return k[0];
+    let i = 0;
+    for (let j = 0; j < k.length - 1; j++) {
+      if (t >= k[j].time && t < k[j+1].time) { i = j; break; }
+      if (j === k.length - 2) i = k.length - 1;
+    }
+    const a = k[i], b = k[i+1];
+    if (!b) return a;
+    const f = Math.max(0, Math.min(1, (t - a.time) / Math.max(0.01, b.time - a.time)));
+    return { viseme: f > 0.85 ? b.viseme : a.viseme, openness: a.openness + (b.openness - a.openness) * (f*f*(3-2*f)) };
+  }
+
+  function drawMouth(headBone, t) {
+    const ls = DATA.clip.lipSync;
+    if (!headBone || !ls || !ls.enabled) return;
+    const vs = evalViseme(t);
+    const sx = ((headBone.head.x + headBone.tail.x) * 0.5) * DATA.drawScale + DATA.offsetX;
+    const sy = ((headBone.head.y + headBone.tail.y) * 0.5) * DATA.drawScale + DATA.offsetY;
+    const L = Math.max(24, headBone.length * DATA.drawScale);
+    const rot = headBone.worldAngle + Math.PI * 0.5;
+    const ms = Math.max(0.45, Math.min(2.0, ls.mouthScale || 1));
+    fx.save(); fx.translate(sx, sy); fx.rotate(rot); fx.translate((ls.mouthOffsetX||0)*L, (ls.mouthOffsetY||0.3)*L);
+    if (ls.coverOriginalMouth) {
+      const sc = ls.skinColor || [242,205,182];
+      fx.save(); fx.scale(L*0.145*ms, L*0.095*ms);
+      const g = fx.createRadialGradient(0,0,0.32,0,0,1);
+      g.addColorStop(0, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0.98)');
+      g.addColorStop(0.68, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0.92)');
+      g.addColorStop(1, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0)');
+      fx.fillStyle = g; fx.beginPath(); fx.arc(0,0,1,0,Math.PI*2); fx.fill(); fx.restore();
+    }
+    const op = Math.max(0, Math.min(1, vs.openness)), lw = Math.max(1.4, L*0.017*ms);
+    const ol = '#4A2525', cv = '#6B212A', tg = '#EA7B8B', th = '#FFFDF9';
+    if (vs.viseme === 'closed' || op < 0.08) {
+      const w = L*0.072*ms, c = (DATA.clip.expression==='sad'||DATA.clip.expression==='angry') ? -L*0.016*ms : L*0.024*ms;
+      fx.strokeStyle = ol; fx.lineWidth = lw*1.1; fx.lineCap = 'round';
+      fx.beginPath(); fx.moveTo(-w,0); fx.quadraticCurveTo(0,c,w,0); fx.stroke();
+    } else if (vs.viseme === 'A' || vs.viseme === 'E') {
+      const w = L*((vs.viseme==='A'?0.082:0.088)+0.016*op)*ms, h = L*((vs.viseme==='A'?0.048:0.036)+(vs.viseme==='A'?0.042:0.03)*op)*ms;
+      fx.beginPath(); fx.moveTo(-w,-h*0.35); fx.quadraticCurveTo(0,-h*0.55,w,-h*0.35); fx.quadraticCurveTo(w*0.82,h*0.92,0,h*0.92); fx.quadraticCurveTo(-w*0.82,h*0.92,-w,-h*0.35); fx.closePath();
+      fx.save(); fx.fillStyle = cv; fx.fill(); fx.clip();
+      fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,h*0.8,w*0.7,h*0.52,0,0,Math.PI*2); fx.fill();
+      fx.fillStyle = th; fx.fillRect(-w,-h*0.55,w*2,h*0.44); fx.restore();
+      fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke();
+    } else if (vs.viseme === 'I') {
+      const w = L*(0.095+0.015*op)*ms, h = L*(0.025+0.026*op)*ms;
+      fx.beginPath(); fx.moveTo(-w,-h*0.25); fx.quadraticCurveTo(0,-h*0.45,w,-h*0.25); fx.quadraticCurveTo(w*0.68,h*0.92,0,h*0.92); fx.quadraticCurveTo(-w*0.68,h*0.92,-w,-h*0.25); fx.closePath();
+      fx.save(); fx.fillStyle = th; fx.fill(); fx.clip(); fx.fillStyle = cv; fx.fillRect(-w,h*0.38,w*2,h); fx.restore();
+      fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke();
+    } else {
+      const rx = L*((vs.viseme==='O'?0.044:0.032)+0.015*op)*ms, ry = L*((vs.viseme==='O'?0.052:0.032)+0.02*op)*ms;
+      fx.beginPath(); fx.ellipse(0,ry*0.12,rx,ry,0,0,Math.PI*2);
+      fx.save(); fx.fillStyle = cv; fx.fill(); fx.clip();
+      if (vs.viseme === 'O') { fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,ry*0.85,rx*0.78,ry*0.55,0,0,Math.PI*2); fx.fill(); }
+      fx.restore(); fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke();
+    }
+    fx.restore();
+  }
+
+  let playing = true, curTime = 0, lastTs = performance.now();
+  toggleBtn.addEventListener('click', () => {
+    playing = !playing;
+    toggleBtn.textContent = playing ? 'Jeda' : 'Putar';
+  });
+
+  const img = new Image();
+  img.onload = () => {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    function frame(ts) {
+      const dt = Math.min(0.05, (ts - lastTs) / 1000);
+      lastTs = ts;
+      if (playing) {
+        curTime = (curTime + dt * Number(speedSel.value || 1)) % Math.max(0.1, DATA.clip.duration);
+      }
+      const pose = evalPose(curTime);
+      const world = computeWorld(pose);
+      deform(world);
+
+      gl.viewport(0, 0, DATA.width, DATA.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform2f(uRes, DATA.width, DATA.height);
+      gl.uniform2f(uOff, DATA.offsetX, DATA.offsetY);
+      gl.uniform1f(uSc, DATA.drawScale);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, deformed, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+      gl.enableVertexAttribArray(aUv);
+      gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+      gl.drawElements(gl.TRIANGLES, tris.length, use32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0);
+
+      drawExpr(world.get('head'), curTime / Math.max(0.1, DATA.clip.duration));
+      drawMouth(world.get('head'), curTime);
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  };
+  img.src = DATA.imageDataUrl;
+  </script>
+</body>
+</html>`;
+
+  onProgress(100);
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
+  const clipSlug = slugifyClipName(ctx.clip.name);
+
+  return {
+    blob,
+    fileName: `${baseName}-${clipSlug}-runtime.html`,
+    mimeType: 'text/html',
+  };
+}
+
+export function triggerBlobDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

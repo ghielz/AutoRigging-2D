@@ -1,0 +1,6 @@
+{
+  "name": "KineRig Studio",
+  "description": "Studio rigging dan animasi karakter 2D berbasis browser dengan automatic mesh generation, geodesic bone binding, weight painting, Inverse Kinematics (IK), preset gerakan, serta ekspor GIF dan Video.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
