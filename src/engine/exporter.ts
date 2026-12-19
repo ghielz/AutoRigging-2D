@@ -1,18 +1,29 @@
 import { applyPalette, GIFEncoder, quantize } from 'gifenc';
 import {
   AnimationClip,
+  AspectRatioPreset,
   Bone,
   ExportSettings,
+  EyeBlinkConfig,
+  IKChain,
   PoseState,
   ProcessedImage,
   RigMesh,
   SkinningMethod,
+  StageConfig,
 } from '../types/rig';
+import { drawEyeBlink, evaluateBlinkClosure } from './eyeBlink';
 import { drawFacialExpression } from './expressionRenderer';
 import { drawLipSyncMouth, evaluateVisemeAtTime } from './lipSync';
 import { BonePhysicsSimulator } from './physics';
 import { computeWorldBones } from './skeleton';
 import { deformMeshVertices } from './skinning';
+import { computeStageExportLayout, drawStageBackground } from './stageRenderer';
+import {
+  evaluateStoryAtTime,
+  flattenStoryToSingleClip,
+  ResolvedStory,
+} from './storySequencer';
 import { evaluateClipAtTime } from './timeline';
 import { WebGLMeshRenderer } from './webglRenderer';
 import { buildZipBlob, ZipEntry } from './zipBuilder';
@@ -28,34 +39,39 @@ export interface ExportContext {
   image: ProcessedImage;
   mesh: RigMesh;
   bones: Bone[];
+  ikChains?: IKChain[];
   clip: AnimationClip;
+  story?: ResolvedStory | null;
   skinningMethod: SkinningMethod;
   physicsEnabledGlobal: boolean;
+  eyeBlink?: EyeBlinkConfig;
+  stageConfig?: StageConfig;
+  stageBgImageEl?: HTMLImageElement | null;
   audioBuffer?: AudioBuffer | null;
 }
 
-export function getExportDimensions(image: ProcessedImage, scale: number): {
+export function getExportDimensions(
+  image: ProcessedImage,
+  scale: number,
+  aspectRatio: AspectRatioPreset = 'auto',
+  charScale = 1.0,
+  charOffsetY = 0
+): {
   width: number;
   height: number;
   offsetX: number;
   offsetY: number;
   drawScale: number;
 } {
-  const marginX = Math.round(image.bbox.width * 0.24);
-  const marginY = Math.round(image.bbox.height * 0.24);
-  const rawW = Math.max(120, Math.min(image.width + marginX * 2, image.bbox.width + marginX * 2));
-  const rawH = Math.max(120, Math.min(image.height + marginY * 2, image.bbox.height + marginY * 2));
+  return computeStageExportLayout(image, scale, aspectRatio, charScale, charOffsetY);
+}
 
-  const width = Math.max(64, Math.round((rawW * scale) / 2) * 2);
-  const height = Math.max(64, Math.round((rawH * scale) / 2) * 2);
+function getEffectiveDuration(ctx: ExportContext): number {
+  return ctx.story ? ctx.story.totalDuration : ctx.clip.duration;
+}
 
-  const charCenterX = image.bbox.minX + image.bbox.width * 0.5;
-  const charCenterY = image.bbox.minY + image.bbox.height * 0.5;
-  const drawScale = scale;
-  const offsetX = width * 0.5 - charCenterX * drawScale;
-  const offsetY = height * 0.5 - charCenterY * drawScale;
-
-  return { width, height, offsetX, offsetY, drawScale };
+function getEffectiveExportName(ctx: ExportContext): string {
+  return ctx.story ? `cerita-${ctx.story.segments.length}-klip` : ctx.clip.name;
 }
 
 function slugifyClipName(name: string): string {
@@ -69,24 +85,41 @@ function slugifyClipName(name: string): string {
 }
 
 function fillBackground(
-  ctx: CanvasRenderingContext2D,
+  canvasCtx: CanvasRenderingContext2D,
   width: number,
   height: number,
   settings: ExportSettings,
-  allowTransparent: boolean
+  allowTransparent: boolean,
+  exportCtx?: ExportContext
 ): void {
-  ctx.clearRect(0, 0, width, height);
+  canvasCtx.clearRect(0, 0, width, height);
   if (allowTransparent && settings.background === 'transparent') {
     return;
   }
-  if (settings.background === 'green') {
-    ctx.fillStyle = '#00B140';
-  } else if (settings.background === 'custom') {
-    ctx.fillStyle = settings.customColor || '#11151E';
-  } else {
-    ctx.fillStyle = '#0B0E14';
+  if (
+    settings.background === 'stage' &&
+    exportCtx?.stageConfig &&
+    exportCtx.stageConfig.bgType !== 'transparent'
+  ) {
+    drawStageBackground(
+      canvasCtx,
+      0,
+      0,
+      width,
+      height,
+      exportCtx.stageConfig,
+      exportCtx.stageBgImageEl ?? null
+    );
+    return;
   }
-  ctx.fillRect(0, 0, width, height);
+  if (settings.background === 'green') {
+    canvasCtx.fillStyle = '#00B140';
+  } else if (settings.background === 'custom') {
+    canvasCtx.fillStyle = settings.customColor || '#11151E';
+  } else {
+    canvasCtx.fillStyle = '#0B0E14';
+  }
+  canvasCtx.fillRect(0, 0, width, height);
 }
 
 /**
@@ -98,25 +131,93 @@ function createWarmedPhysicsSim(ctx: ExportContext, fps: number): BonePhysicsSim
   }
   const sim = new BonePhysicsSimulator();
   const dt = 1 / Math.max(12, fps);
-  const warmupSteps = Math.max(12, Math.round(Math.min(ctx.clip.duration, 1.2) * fps));
+  const totalDur = getEffectiveDuration(ctx);
+  const warmupSteps = Math.max(12, Math.round(Math.min(totalDur, 1.2) * fps));
   for (let i = 0; i < warmupSteps; i++) {
-    const t =
-      (((ctx.clip.duration - (warmupSteps - i) * dt) % ctx.clip.duration) + ctx.clip.duration) %
-      ctx.clip.duration;
-    const basePose = evaluateClipAtTime(ctx.clip, t, ctx.bones);
+    const t = (((totalDur - (warmupSteps - i) * dt) % totalDur) + totalDur) % totalDur;
+    const basePose = ctx.story
+      ? evaluateStoryAtTime(ctx.story, t, ctx.bones).pose
+      : evaluateClipAtTime(ctx.clip, t, ctx.bones);
     sim.step(ctx.bones, basePose, dt);
   }
   return sim;
 }
 
-function evaluatePoseWithOptionalPhysics(
+function evaluateFrameWithOptionalPhysics(
   ctx: ExportContext,
   t: number,
   dt: number,
   sim: BonePhysicsSimulator | null
-): PoseState {
+): {
+  pose: PoseState;
+  activeClip: AnimationClip;
+  localTime: number;
+} {
+  if (ctx.story) {
+    const ev = evaluateStoryAtTime(ctx.story, t, ctx.bones);
+    return {
+      pose: sim ? sim.step(ctx.bones, ev.pose, dt) : ev.pose,
+      activeClip: ev.activeClip,
+      localTime: ev.localTime,
+    };
+  }
   const basePose = evaluateClipAtTime(ctx.clip, t, ctx.bones);
-  return sim ? sim.step(ctx.bones, basePose, dt) : basePose;
+  return {
+    pose: sim ? sim.step(ctx.bones, basePose, dt) : basePose,
+    activeClip: ctx.clip,
+    localTime: t,
+  };
+}
+
+function renderFaceOverlays(
+  targetCtx: CanvasRenderingContext2D,
+  exportCtx: ExportContext,
+  activeClip: AnimationClip,
+  globalTime: number,
+  localTime: number,
+  headBone: ReturnType<typeof computeWorldBones> extends Map<string, infer V> ? V | undefined : never,
+  offsetX: number,
+  offsetY: number,
+  drawScale: number
+): void {
+  if (exportCtx.eyeBlink?.enabled) {
+    const blinkClosure = evaluateBlinkClosure(exportCtx.eyeBlink, globalTime);
+    if (blinkClosure > 0.015) {
+      drawEyeBlink(
+        targetCtx,
+        headBone,
+        exportCtx.eyeBlink,
+        blinkClosure,
+        activeClip.expression,
+        offsetX,
+        offsetY,
+        drawScale
+      );
+    }
+  }
+  drawFacialExpression(
+    targetCtx,
+    headBone,
+    activeClip.expression,
+    localTime / Math.max(0.1, activeClip.duration),
+    offsetX,
+    offsetY,
+    drawScale
+  );
+  if (activeClip.lipSync?.enabled) {
+    const vs = evaluateVisemeAtTime(activeClip.lipSync, localTime, activeClip.duration);
+    drawLipSyncMouth(
+      targetCtx,
+      headBone,
+      activeClip.lipSync,
+      vs.viseme,
+      vs.openness,
+      activeClip.expression,
+      offsetX,
+      offsetY,
+      drawScale
+    );
+  }
 }
 
 function canvasToPngUint8Array(canvas: HTMLCanvasElement): Promise<Uint8Array> {
@@ -140,7 +241,14 @@ export async function exportAnimationToGif(
   settings: ExportSettings,
   onProgress: (percent: number) => void
 ): Promise<ExportResult> {
-  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(
+    ctx.image,
+    settings.scale,
+    settings.aspectRatio,
+    ctx.stageConfig?.charScale ?? 1,
+    ctx.stageConfig?.charOffsetY ?? 0
+  );
+  const totalDur = getEffectiveDuration(ctx);
 
   const glCanvas = document.createElement('canvas');
   glCanvas.width = width;
@@ -154,7 +262,7 @@ export async function exportAnimationToGif(
   const compCtx = compCanvas.getContext('2d', { willReadFrequently: true })!;
 
   const fps = Math.max(8, Math.min(30, settings.fps));
-  const totalFrames = Math.max(2, Math.round(ctx.clip.duration * fps));
+  const totalFrames = Math.max(2, Math.round(totalDur * fps));
   const delayMs = Math.round(1000 / fps);
   const dt = 1 / fps;
   const isTransparent = settings.background === 'transparent';
@@ -163,38 +271,26 @@ export async function exportAnimationToGif(
   const gif = GIFEncoder();
 
   for (let f = 0; f < totalFrames; f++) {
-    const t = (f / totalFrames) * ctx.clip.duration;
-    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dt, sim);
+    const t = (f / totalFrames) * totalDur;
+    const { pose, activeClip, localTime } = evaluateFrameWithOptionalPhysics(ctx, t, dt, sim);
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
 
     renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
 
-    fillBackground(compCtx, width, height, settings, true);
+    fillBackground(compCtx, width, height, settings, true, ctx);
     compCtx.drawImage(glCanvas, 0, 0);
-    drawFacialExpression(
+    renderFaceOverlays(
       compCtx,
+      ctx,
+      activeClip,
+      t,
+      localTime,
       worldBones.get('head'),
-      ctx.clip.expression,
-      t / Math.max(0.1, ctx.clip.duration),
       offsetX,
       offsetY,
       drawScale
     );
-    if (ctx.clip.lipSync?.enabled) {
-      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
-      drawLipSyncMouth(
-        compCtx,
-        worldBones.get('head'),
-        ctx.clip.lipSync,
-        vs.viseme,
-        vs.openness,
-        ctx.clip.expression,
-        offsetX,
-        offsetY,
-        drawScale
-      );
-    }
 
     const imgData = compCtx.getImageData(0, 0, width, height);
     const rgba = imgData.data;
@@ -245,7 +341,7 @@ export async function exportAnimationToGif(
   safeBytes.set(bytes);
   const blob = new Blob([safeBytes.buffer], { type: 'image/gif' });
   const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
-  const clipSlug = slugifyClipName(ctx.clip.name);
+  const clipSlug = slugifyClipName(getEffectiveExportName(ctx));
 
   return {
     blob,
@@ -266,7 +362,14 @@ export async function exportAnimationToVideo(
     throw new Error('Browser ini tidak mendukung perekaman video MediaRecorder.');
   }
 
-  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(
+    ctx.image,
+    settings.scale,
+    settings.aspectRatio,
+    ctx.stageConfig?.charScale ?? 1,
+    ctx.stageConfig?.charOffsetY ?? 0
+  );
+  const totalDur = getEffectiveDuration(ctx);
 
   const glCanvas = document.createElement('canvas');
   glCanvas.width = width;
@@ -343,35 +446,23 @@ export async function exportAnimationToVideo(
   let lastPerf = performance.now();
 
   const drawFrameAt = (t: number, dtSec: number) => {
-    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dtSec, sim);
+    const { pose, activeClip, localTime } = evaluateFrameWithOptionalPhysics(ctx, t, dtSec, sim);
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
     renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
-    fillBackground(compCtx, width, height, settings, allowAlpha);
+    fillBackground(compCtx, width, height, settings, allowAlpha, ctx);
     compCtx.drawImage(glCanvas, 0, 0);
-    drawFacialExpression(
+    renderFaceOverlays(
       compCtx,
+      ctx,
+      activeClip,
+      t,
+      localTime,
       worldBones.get('head'),
-      ctx.clip.expression,
-      t / Math.max(0.1, ctx.clip.duration),
       offsetX,
       offsetY,
       drawScale
     );
-    if (ctx.clip.lipSync?.enabled) {
-      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
-      drawLipSyncMouth(
-        compCtx,
-        worldBones.get('head'),
-        ctx.clip.lipSync,
-        vs.viseme,
-        vs.openness,
-        ctx.clip.expression,
-        offsetX,
-        offsetY,
-        drawScale
-      );
-    }
   };
 
   drawFrameAt(0, 1 / fps);
@@ -384,7 +475,7 @@ export async function exportAnimationToVideo(
     }
   }
 
-  const totalDurationMs = Math.max(500, ctx.clip.duration * 1000);
+  const totalDurationMs = Math.max(500, totalDur * 1000);
   const startTime = performance.now();
   lastPerf = startTime;
 
@@ -394,7 +485,7 @@ export async function exportAnimationToVideo(
       lastPerf = now;
       const elapsed = now - startTime;
       const progress = Math.min(1, elapsed / totalDurationMs);
-      const t = progress * ctx.clip.duration;
+      const t = progress * totalDur;
       drawFrameAt(t, dtSec);
       onProgress(Math.round(progress * 100));
 
@@ -425,7 +516,7 @@ export async function exportAnimationToVideo(
   renderer.dispose();
 
   const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
-  const clipSlug = slugifyClipName(ctx.clip.name);
+  const clipSlug = slugifyClipName(getEffectiveExportName(ctx));
   return {
     blob,
     fileName: `${baseName}-${clipSlug}.${chosen.ext}`,
@@ -441,9 +532,16 @@ export async function exportAnimationToSpriteSheet(
   settings: ExportSettings,
   onProgress: (percent: number) => void
 ): Promise<ExportResult> {
-  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(
+    ctx.image,
+    settings.scale,
+    settings.aspectRatio,
+    ctx.stageConfig?.charScale ?? 1,
+    ctx.stageConfig?.charOffsetY ?? 0
+  );
+  const totalDur = getEffectiveDuration(ctx);
   const fps = Math.max(6, Math.min(30, settings.fps));
-  const totalFrames = Math.max(2, Math.round(ctx.clip.duration * fps));
+  const totalFrames = Math.max(2, Math.round(totalDur * fps));
   const dt = 1 / fps;
 
   const cols =
@@ -470,43 +568,31 @@ export async function exportAnimationToSpriteSheet(
   sheetCanvas.width = sheetW;
   sheetCanvas.height = sheetH;
   const sheetCtx = sheetCanvas.getContext('2d')!;
-  fillBackground(sheetCtx, sheetW, sheetH, settings, true);
+  sheetCtx.clearRect(0, 0, sheetW, sheetH);
 
   const sim = createWarmedPhysicsSim(ctx, fps);
 
   for (let f = 0; f < totalFrames; f++) {
-    const t = (f / totalFrames) * ctx.clip.duration;
-    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dt, sim);
+    const t = (f / totalFrames) * totalDur;
+    const { pose, activeClip, localTime } = evaluateFrameWithOptionalPhysics(ctx, t, dt, sim);
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
 
     renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
 
-    frameCtx.clearRect(0, 0, width, height);
+    fillBackground(frameCtx, width, height, settings, true, ctx);
     frameCtx.drawImage(glCanvas, 0, 0);
-    drawFacialExpression(
+    renderFaceOverlays(
       frameCtx,
+      ctx,
+      activeClip,
+      t,
+      localTime,
       worldBones.get('head'),
-      ctx.clip.expression,
-      t / Math.max(0.1, ctx.clip.duration),
       offsetX,
       offsetY,
       drawScale
     );
-    if (ctx.clip.lipSync?.enabled) {
-      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
-      drawLipSyncMouth(
-        frameCtx,
-        worldBones.get('head'),
-        ctx.clip.lipSync,
-        vs.viseme,
-        vs.openness,
-        ctx.clip.expression,
-        offsetX,
-        offsetY,
-        drawScale
-      );
-    }
 
     const col = f % cols;
     const row = Math.floor(f / cols);
@@ -523,13 +609,13 @@ export async function exportAnimationToSpriteSheet(
   safeBytes.set(pngBytes);
   const blob = new Blob([safeBytes.buffer], { type: 'image/png' });
   const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
-  const clipSlug = slugifyClipName(ctx.clip.name);
+  const clipSlug = slugifyClipName(getEffectiveExportName(ctx));
 
   const extraFiles: { blob: Blob; fileName: string }[] = [];
   if (settings.includeSpriteMeta) {
     const meta = {
       image: `${baseName}-${clipSlug}-spritesheet.png`,
-      clipName: ctx.clip.name,
+      clipName: getEffectiveExportName(ctx),
       expression: ctx.clip.expression,
       frameWidth: width,
       frameHeight: height,
@@ -537,7 +623,7 @@ export async function exportAnimationToSpriteSheet(
       rows,
       totalFrames,
       fps,
-      durationSeconds: ctx.clip.duration,
+      durationSeconds: totalDur,
       frames: Array.from({ length: totalFrames }, (_, idx) => ({
         index: idx,
         x: (idx % cols) * width,
@@ -569,9 +655,16 @@ export async function exportAnimationToPngSequenceZip(
   settings: ExportSettings,
   onProgress: (percent: number) => void
 ): Promise<ExportResult> {
-  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(
+    ctx.image,
+    settings.scale,
+    settings.aspectRatio,
+    ctx.stageConfig?.charScale ?? 1,
+    ctx.stageConfig?.charOffsetY ?? 0
+  );
+  const totalDur = getEffectiveDuration(ctx);
   const fps = Math.max(6, Math.min(30, settings.fps));
-  const totalFrames = Math.max(2, Math.round(ctx.clip.duration * fps));
+  const totalFrames = Math.max(2, Math.round(totalDur * fps));
   const dt = 1 / fps;
 
   const glCanvas = document.createElement('canvas');
@@ -589,38 +682,26 @@ export async function exportAnimationToPngSequenceZip(
   const entries: ZipEntry[] = [];
 
   for (let f = 0; f < totalFrames; f++) {
-    const t = (f / totalFrames) * ctx.clip.duration;
-    const pose = evaluatePoseWithOptionalPhysics(ctx, t, dt, sim);
+    const t = (f / totalFrames) * totalDur;
+    const { pose, activeClip, localTime } = evaluateFrameWithOptionalPhysics(ctx, t, dt, sim);
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
 
     renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
 
-    fillBackground(compCtx, width, height, settings, true);
+    fillBackground(compCtx, width, height, settings, true, ctx);
     compCtx.drawImage(glCanvas, 0, 0);
-    drawFacialExpression(
+    renderFaceOverlays(
       compCtx,
+      ctx,
+      activeClip,
+      t,
+      localTime,
       worldBones.get('head'),
-      ctx.clip.expression,
-      t / Math.max(0.1, ctx.clip.duration),
       offsetX,
       offsetY,
       drawScale
     );
-    if (ctx.clip.lipSync?.enabled) {
-      const vs = evaluateVisemeAtTime(ctx.clip.lipSync, t, ctx.clip.duration);
-      drawLipSyncMouth(
-        compCtx,
-        worldBones.get('head'),
-        ctx.clip.lipSync,
-        vs.viseme,
-        vs.openness,
-        ctx.clip.expression,
-        offsetX,
-        offsetY,
-        drawScale
-      );
-    }
 
     const pngBytes = await canvasToPngUint8Array(compCanvas);
     const num = String(f + 1).padStart(4, '0');
@@ -636,13 +717,13 @@ export async function exportAnimationToPngSequenceZip(
   renderer.dispose();
 
   const manifest = {
-    clipName: ctx.clip.name,
+    clipName: getEffectiveExportName(ctx),
     expression: ctx.clip.expression,
     frameWidth: width,
     frameHeight: height,
     totalFrames,
     fps,
-    durationSeconds: ctx.clip.duration,
+    durationSeconds: totalDur,
   };
   entries.push({
     name: 'manifest.json',
@@ -651,7 +732,7 @@ export async function exportAnimationToPngSequenceZip(
 
   const zipBlob = buildZipBlob(entries);
   const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
-  const clipSlug = slugifyClipName(ctx.clip.name);
+  const clipSlug = slugifyClipName(getEffectiveExportName(ctx));
 
   return {
     blob: zipBlob,
@@ -670,8 +751,28 @@ export async function exportAnimationToHtmlRuntime(
   onProgress: (percent: number) => void
 ): Promise<ExportResult> {
   onProgress(20);
-  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(ctx.image, settings.scale);
+  const { width, height, offsetX, offsetY, drawScale } = getExportDimensions(
+    ctx.image,
+    settings.scale,
+    settings.aspectRatio,
+    ctx.stageConfig?.charScale ?? 1,
+    ctx.stageConfig?.charOffsetY ?? 0
+  );
   const imageDataUrl = ctx.image.processedCanvas.toDataURL('image/png');
+  const exportClip = ctx.story
+    ? flattenStoryToSingleClip(ctx.story, ctx.bones, settings.fps)
+    : ctx.clip;
+
+  // Pre-render stage backdrop image URL when exporting with stage background
+  let stageBgCss = '';
+  if (settings.background === 'stage' && ctx.stageConfig && ctx.stageConfig.bgType !== 'transparent') {
+    const bgCan = document.createElement('canvas');
+    bgCan.width = width;
+    bgCan.height = height;
+    const bgC = bgCan.getContext('2d')!;
+    drawStageBackground(bgC, 0, 0, width, height, ctx.stageConfig, ctx.stageBgImageEl ?? null);
+    stageBgCss = `url(${bgCan.toDataURL('image/jpeg', 0.88)}) center / cover no-repeat`;
+  }
 
   onProgress(55);
   const runtimePayload = {
@@ -684,6 +785,7 @@ export async function exportAnimationToHtmlRuntime(
     customColor: settings.customColor,
     skinningMethod: ctx.skinningMethod,
     imageDataUrl,
+    eyeBlink: ctx.eyeBlink ?? null,
     bones: ctx.bones.map((b) => ({
       id: b.id,
       parentId: b.parentId,
@@ -696,17 +798,17 @@ export async function exportAnimationToHtmlRuntime(
       weights: ctx.mesh.weights,
     },
     clip: {
-      name: ctx.clip.name,
-      duration: ctx.clip.duration,
-      fps: ctx.clip.fps,
-      expression: ctx.clip.expression,
-      keyframes: ctx.clip.keyframes,
-      lipSync: ctx.clip.lipSync ?? null,
+      name: exportClip.name,
+      duration: exportClip.duration,
+      fps: exportClip.fps,
+      expression: exportClip.expression,
+      keyframes: exportClip.keyframes,
+      lipSync: exportClip.lipSync ?? null,
     },
   };
 
   const safeJson = JSON.stringify(runtimePayload).replace(/<\/script/gi, '<\\/script');
-  const escapedTitle = ctx.clip.name.replace(/[<>&"]/g, (ch) =>
+  const escapedTitle = exportClip.name.replace(/[<>&"]/g, (ch) =>
     ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '&' ? '&amp;' : '&quot;'
   );
 
@@ -747,6 +849,7 @@ export async function exportAnimationToHtmlRuntime(
     .stage.bg-dark { background: #0b0e14; }
     .stage.bg-green { background: #00b140; }
     .stage.bg-custom { background: ${settings.customColor || '#11151E'}; }
+    .stage.bg-stage { background: ${stageBgCss || '#0b0e14'}; }
     canvas { display: block; max-width: 92vw; max-height: 75vh; width: auto; height: auto; }
     #fx { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
     .bar {
@@ -1061,14 +1164,19 @@ export async function exportAnimationToHtmlRuntime(
     const ls = DATA.clip.lipSync;
     if (!headBone || !ls || !ls.enabled) return;
     const vs = evalViseme(t);
+    const style = ls.mouthStyle || '3d_chibi';
+    const is3D = style === '3d_chibi' || style === 'fangs';
+    const hasFangs = style === 'fangs';
     const sx = ((headBone.head.x + headBone.tail.x) * 0.5) * DATA.drawScale + DATA.offsetX;
     const sy = ((headBone.head.y + headBone.tail.y) * 0.5) * DATA.drawScale + DATA.offsetY;
     const L = Math.max(24, headBone.length * DATA.drawScale);
     const rot = headBone.worldAngle + Math.PI * 0.5;
     const ms = Math.max(0.45, Math.min(2.0, ls.mouthScale || 1));
+    const sc = ls.skinColor || [242,205,182];
+    const dRgb = (f) => 'rgb('+Math.round(sc[0]*f)+','+Math.round(sc[1]*f)+','+Math.round(sc[2]*f)+')';
+    const lRgb = (f, a) => 'rgba('+Math.min(255,Math.round(sc[0]+(255-sc[0])*f))+','+Math.min(255,Math.round(sc[1]+(255-sc[1])*f))+','+Math.min(255,Math.round(sc[2]+(255-sc[2])*f))+','+a+')';
     fx.save(); fx.translate(sx, sy); fx.rotate(rot); fx.translate((ls.mouthOffsetX||0)*L, (ls.mouthOffsetY||0.3)*L);
     if (ls.coverOriginalMouth) {
-      const sc = ls.skinColor || [242,205,182];
       fx.save(); fx.scale(L*0.145*ms, L*0.095*ms);
       const g = fx.createRadialGradient(0,0,0.32,0,0,1);
       g.addColorStop(0, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0.98)');
@@ -1076,27 +1184,91 @@ export async function exportAnimationToHtmlRuntime(
       g.addColorStop(1, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0)');
       fx.fillStyle = g; fx.beginPath(); fx.arc(0,0,1,0,Math.PI*2); fx.fill(); fx.restore();
     }
-    const op = Math.max(0, Math.min(1, vs.openness)), lw = Math.max(1.2, L*0.013*ms);
-    const ol = '#4A2525', cv = '#6B212A', tg = '#EA7B8B', th = '#FFFDF9';
+    const op = Math.max(0, Math.min(1, vs.openness)), lw = Math.max(1.1, L*(is3D?0.01:0.013)*ms);
+    const ol = is3D ? dRgb(0.42) : '#4A2525';
+    const cv = is3D ? '#4B1618' : '#6B212A', tg = is3D ? '#D86A6F' : '#EA7B8B', th = is3D ? '#F5EFEA' : '#FFFDF9';
     fx.lineJoin = 'round'; fx.lineCap = 'round';
+    const drawTeethBar = (w, topY, botY) => {
+      const g = fx.createLinearGradient(0, topY, 0, botY);
+      g.addColorStop(0, is3D ? '#DCD2CA' : th); g.addColorStop(0.45, th); g.addColorStop(1, '#FFFDFB');
+      fx.fillStyle = g;
+      if (hasFangs) {
+        const fxPos = w*0.56, fd = (botY-topY)*0.55;
+        fx.beginPath(); fx.moveTo(-w, topY); fx.lineTo(w, topY); fx.lineTo(w, botY*0.85);
+        fx.lineTo(fxPos+w*0.13, botY*0.92); fx.lineTo(fxPos, botY+fd); fx.lineTo(fxPos-w*0.11, botY*0.92);
+        fx.quadraticCurveTo(0, botY*1.04, -fxPos+w*0.11, botY*0.92);
+        fx.lineTo(-fxPos, botY+fd); fx.lineTo(-fxPos-w*0.13, botY*0.92);
+        fx.lineTo(-w, botY*0.85); fx.closePath(); fx.fill();
+      } else {
+        fx.beginPath(); fx.moveTo(-w, topY); fx.lineTo(w, topY); fx.lineTo(w, botY*0.7);
+        fx.quadraticCurveTo(0, botY*1.12, -w, botY*0.7); fx.closePath(); fx.fill();
+      }
+    };
+    const drawRim = (w, h) => {
+      if (!is3D) return;
+      fx.strokeStyle = lRgb(0.42, 0.55); fx.lineWidth = Math.max(1.2, L*0.012*ms);
+      fx.beginPath(); fx.moveTo(-w*0.65, h*0.64); fx.quadraticCurveTo(0, h*1.04, w*0.65, h*0.64); fx.stroke();
+    };
     if (vs.viseme === 'closed' || op < 0.08) {
-      const w = L*0.072*ms, c = (DATA.clip.expression==='sad'||DATA.clip.expression==='angry') ? -L*0.016*ms : L*0.024*ms;
-      fx.strokeStyle = ol; fx.lineWidth = lw*1.15;
-      fx.beginPath(); fx.moveTo(-w,0); fx.quadraticCurveTo(0,c,w,0); fx.stroke();
+      const w = L*0.072*ms;
+      if (style === 'cat') {
+        const d = L*0.022*ms;
+        fx.strokeStyle = ol; fx.lineWidth = lw*1.15;
+        fx.beginPath(); fx.moveTo(-w, -d*0.2); fx.quadraticCurveTo(-w*0.5, d*1.25, 0, -d*0.15);
+        fx.quadraticCurveTo(w*0.5, d*1.25, w, -d*0.2); fx.stroke();
+      } else {
+        const c = (DATA.clip.expression==='sad'||DATA.clip.expression==='angry') ? -L*0.016*ms : L*0.024*ms;
+        fx.strokeStyle = ol; fx.lineWidth = lw*1.15;
+        fx.beginPath(); fx.moveTo(-w,0); fx.quadraticCurveTo(0,c,w,0); fx.stroke();
+        if (hasFangs) {
+          const fw = w*0.16, fh = L*0.02*ms, xp = w*0.44, yp = c*0.45;
+          fx.fillStyle = th; fx.strokeStyle = ol; fx.lineWidth = Math.max(0.8, lw*0.7);
+          fx.beginPath(); fx.moveTo(xp-fw, yp); fx.lineTo(xp, yp+fh); fx.lineTo(xp+fw, yp); fx.closePath(); fx.fill(); fx.stroke();
+        }
+      }
     } else if (vs.viseme === 'A' || vs.viseme === 'E') {
       const w = L*((vs.viseme==='A'?0.082:0.088)+0.016*op)*ms, h = L*((vs.viseme==='A'?0.048:0.036)+(vs.viseme==='A'?0.042:0.03)*op)*ms;
       const mp = new Path2D();
-      mp.moveTo(-w,-h*0.35); mp.quadraticCurveTo(0,-h*0.5,w,-h*0.35); mp.quadraticCurveTo(w*0.82,h*0.92,0,h*0.92); mp.quadraticCurveTo(-w*0.82,h*0.92,-w,-h*0.35); mp.closePath();
-      fx.save(); fx.fillStyle = cv; fx.fill(mp); fx.clip(mp);
-      fx.fillStyle = tg; fx.beginPath(); fx.ellipse(0,h*0.8,w*0.7,h*0.5,0,0,Math.PI*2); fx.fill();
-      fx.fillStyle = th; fx.fillRect(-w,-h*0.55,w*2,h*0.42); fx.restore();
+      if (style === 'cat') {
+        mp.moveTo(-w,-h*0.32); mp.quadraticCurveTo(-w*0.5,h*0.06,0,-h*0.34); mp.quadraticCurveTo(w*0.5,h*0.06,w,-h*0.32);
+        mp.quadraticCurveTo(w*0.78,h*0.92,0,h*0.92); mp.quadraticCurveTo(-w*0.78,h*0.92,-w,-h*0.32); mp.closePath();
+      } else {
+        mp.moveTo(-w,-h*0.35); mp.quadraticCurveTo(0,-h*0.48,w,-h*0.35); mp.quadraticCurveTo(w*0.82,h*0.92,0,h*0.92); mp.quadraticCurveTo(-w*0.82,h*0.92,-w,-h*0.35); mp.closePath();
+      }
+      fx.save();
+      if (is3D) {
+        const cg = fx.createLinearGradient(0, -h*0.5, 0, h*0.92);
+        cg.addColorStop(0, '#2D0C0E'); cg.addColorStop(0.55, cv); cg.addColorStop(1, '#662024');
+        fx.fillStyle = cg;
+      } else { fx.fillStyle = cv; }
+      fx.fill(mp); fx.clip(mp);
+      if (is3D) {
+        const tgG = fx.createRadialGradient(0, h*0.58, w*0.08, 0, h*0.78, w*0.78);
+        tgG.addColorStop(0, '#E7888C'); tgG.addColorStop(0.55, tg); tgG.addColorStop(1, '#9E3E44');
+        fx.fillStyle = tgG;
+      } else { fx.fillStyle = tg; }
+      fx.beginPath(); fx.ellipse(0,h*0.8,w*0.72,h*0.52,0,0,Math.PI*2); fx.fill();
+      if (style !== 'cat') drawTeethBar(w, -h*0.55, -h*0.05);
+      fx.restore();
       fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke(mp);
+      drawRim(w, h);
     } else if (vs.viseme === 'I') {
       const w = L*(0.095+0.015*op)*ms, h = L*(0.025+0.026*op)*ms;
       const mp = new Path2D();
       mp.moveTo(-w,-h*0.25); mp.quadraticCurveTo(0,-h*0.45,w,-h*0.25); mp.quadraticCurveTo(w*0.68,h*0.92,0,h*0.92); mp.quadraticCurveTo(-w*0.68,h*0.92,-w,-h*0.25); mp.closePath();
-      fx.save(); fx.fillStyle = th; fx.fill(mp); fx.clip(mp); fx.fillStyle = cv; fx.fillRect(-w,h*0.38,w*2,h); fx.restore();
+      fx.save(); fx.fillStyle = th; fx.fill(mp); fx.clip(mp);
+      if (hasFangs) {
+        fx.strokeStyle = 'rgba(130,96,86,0.55)'; fx.lineWidth = Math.max(0.9, lw*0.75);
+        const xp = w*0.56;
+        fx.beginPath(); fx.moveTo(-w, h*0.08); fx.lineTo(-xp-w*0.1, h*0.14); fx.lineTo(-xp, h*0.58);
+        fx.lineTo(-xp+w*0.1, h*0.14); fx.quadraticCurveTo(0, h*0.22, xp-w*0.1, h*0.14);
+        fx.lineTo(xp, h*0.58); fx.lineTo(xp+w*0.1, h*0.14); fx.lineTo(w, h*0.08); fx.stroke();
+      } else {
+        fx.fillStyle = cv; fx.fillRect(-w,h*0.38,w*2,h);
+      }
+      fx.restore();
       fx.strokeStyle = ol; fx.lineWidth = lw; fx.stroke(mp);
+      drawRim(w, h);
     } else {
       const rx = L*((vs.viseme==='O'?0.044:0.032)+0.015*op)*ms, ry = L*((vs.viseme==='O'?0.052:0.032)+0.02*op)*ms;
       const mp = new Path2D();
@@ -1152,6 +1324,43 @@ export async function exportAnimationToHtmlRuntime(
       gl.drawElements(gl.TRIANGLES, tris.length, use32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0);
 
       drawExpr(world.get('head'), curTime / Math.max(0.1, DATA.clip.duration));
+      if (DATA.eyeBlink && DATA.eyeBlink.enabled) {
+        const eb = DATA.eyeBlink, iv = Math.max(1.4, eb.interval || 3.1);
+        const cyc = Math.floor(curTime / iv), inc = curTime - cyc * iv;
+        const jit = ((cyc * 0.6180339) % 1) * Math.min(0.45, iv * 0.18);
+        const pulse = (u) => u <= 0 || u >= 0.205 ? 0 : u < 0.065 ? (u/0.065)**2*(3-2*(u/0.065)) : u < 0.1 ? 1 : 1 - ((u-0.1)/0.105)**2*(3-2*((u-0.1)/0.105));
+        let cl = pulse(inc - Math.min(iv - 0.35, 0.55 + jit));
+        if (eb.doubleBlink && cyc % 3 === 1) cl = Math.max(cl, pulse(inc - (Math.min(iv - 0.35, 0.55 + jit) + 0.27)) * 0.96);
+        const hb = world.get('head');
+        if (hb && cl > 0.015) {
+          const sx = ((hb.head.x + hb.tail.x)*0.5)*DATA.drawScale + DATA.offsetX;
+          const sy = ((hb.head.y + hb.tail.y)*0.5)*DATA.drawScale + DATA.offsetY;
+          const L = Math.max(24, hb.length * DATA.drawScale), rot = hb.worldAngle + Math.PI * 0.5;
+          const es = eb.eyeScale || 1, sp = (eb.eyeSpacing || 0.21) * L, ey = (eb.eyeOffsetY ?? -0.02) * L;
+          const rx = L*0.125*es, ry = L*0.115*es, sc = eb.skinColor || [242,205,182];
+          const happy = eb.style === 'happy' || (eb.style === 'auto' && DATA.clip.expression === 'happy');
+          fx.save(); fx.translate(sx, sy); fx.rotate(rot);
+          [-1, 1].forEach((side) => {
+            fx.save(); fx.translate(side * sp, ey);
+            const lc = new Path2D(); lc.ellipse(0, 0, rx*1.18, ry*1.24, 0, 0, Math.PI*2);
+            fx.save(); fx.clip(lc);
+            const st = -ry*1.3, sb = -ry*1.15 + ry*2.45*cl;
+            const g = fx.createLinearGradient(0, st, 0, sb + ry*0.16);
+            g.addColorStop(0, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0.96)');
+            g.addColorStop(0.84, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0.99)');
+            g.addColorStop(1, 'rgba('+sc[0]+','+sc[1]+','+sc[2]+',0)');
+            fx.fillStyle = g; fx.fillRect(-rx*1.35, st, rx*2.7, Math.max(1, sb - st) + ry*0.18);
+            fx.restore();
+            const ly = -ry*0.85 + ry*1.28*cl;
+            fx.strokeStyle = 'rgba(48,28,28,'+Math.min(1,0.25+cl*0.85)+')'; fx.lineWidth = Math.max(1.8, L*0.022*es); fx.lineCap = 'round';
+            fx.beginPath();
+            if (happy && cl > 0.45) { fx.moveTo(-rx*0.96, ly+ry*0.12); fx.quadraticCurveTo(0, ly-ry*0.58*((cl-0.45)/0.55), rx*0.96, ly+ry*0.12); }
+            else { fx.moveTo(-rx*0.96, ly); fx.quadraticCurveTo(0, ly+ry*(0.34*cl-0.12*(1-cl)), rx*0.96, ly); }
+            fx.stroke(); fx.restore();
+          });
+          fx.restore();
+        }
+      }
       drawMouth(world.get('head'), curTime);
       requestAnimationFrame(frame);
     }
@@ -1165,12 +1374,103 @@ export async function exportAnimationToHtmlRuntime(
   onProgress(100);
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
   const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
-  const clipSlug = slugifyClipName(ctx.clip.name);
+  const clipSlug = slugifyClipName(getEffectiveExportName(ctx));
 
   return {
     blob,
     fileName: `${baseName}-${clipSlug}-runtime.html`,
     mimeType: 'text/html',
+  };
+}
+
+/**
+ * Exports complete skeleton bones, IK chains, mesh vertices/triangles/weights,
+ * animation keyframes, lip-sync visemes, eye-blink config, and texture PNG as portable JSON.
+ */
+export async function exportAnimationToRigJson(
+  ctx: ExportContext,
+  settings: ExportSettings,
+  onProgress: (percent: number) => void
+): Promise<ExportResult> {
+  onProgress(25);
+  const textureDataUrl = ctx.image.processedCanvas.toDataURL('image/png');
+  const exportClip = ctx.story
+    ? flattenStoryToSingleClip(ctx.story, ctx.bones, settings.fps)
+    : ctx.clip;
+
+  onProgress(65);
+  const payload = {
+    format: 'kinerig-rig-data',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    character: {
+      fileName: ctx.image.fileName,
+      width: ctx.image.width,
+      height: ctx.image.height,
+      bbox: ctx.image.bbox,
+      textureDataUrl,
+    },
+    skinningMethod: ctx.skinningMethod,
+    physicsEnabledGlobal: ctx.physicsEnabledGlobal,
+    bones: ctx.bones.map((b) => ({
+      id: b.id,
+      name: b.name,
+      parentId: b.parentId,
+      head: b.head,
+      tail: b.tail,
+      length: Math.hypot(b.tail.x - b.head.x, b.tail.y - b.head.y),
+      restAngleRad: Math.atan2(b.tail.y - b.head.y, b.tail.x - b.head.x),
+      color: b.color,
+      physics: b.physics ?? null,
+    })),
+    ikChains: (ctx.ikChains ?? []).map((ik) => ({
+      id: ik.id,
+      name: ik.name,
+      boneIds: ik.boneIds,
+      bendDirection: ik.bendDirection,
+      enabled: ik.enabled,
+    })),
+    mesh: {
+      vertexCount: ctx.mesh.vertices.length,
+      triangleCount: Math.floor(ctx.mesh.triangles.length / 3),
+      vertices: ctx.mesh.vertices,
+      triangles: ctx.mesh.triangles,
+      weights: ctx.mesh.weights,
+    },
+    eyeBlink: ctx.eyeBlink ?? null,
+    stageConfig: ctx.stageConfig ?? null,
+    animation: {
+      scope: ctx.story ? 'story' : 'clip',
+      name: exportClip.name,
+      duration: exportClip.duration,
+      fps: exportClip.fps,
+      expression: exportClip.expression,
+      lipSync: exportClip.lipSync ?? null,
+      keyframes: exportClip.keyframes,
+      storySegments: ctx.story
+        ? ctx.story.segments.map((seg) => ({
+            clipId: seg.clip.id,
+            clipName: seg.clip.name,
+            startTime: seg.startTime,
+            endTime: seg.endTime,
+            duration: seg.duration,
+            expression: seg.clip.expression,
+          }))
+        : null,
+    },
+  };
+
+  const jsonStr = JSON.stringify(payload, null, 2);
+  onProgress(100);
+
+  const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+  const baseName = ctx.image.fileName.replace(/\.[^.]+$/, '') || 'kinerig';
+  const clipSlug = slugifyClipName(getEffectiveExportName(ctx));
+
+  return {
+    blob,
+    fileName: `${baseName}-${clipSlug}-rig-data.json`,
+    mimeType: 'application/json',
   };
 }
 

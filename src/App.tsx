@@ -5,6 +5,7 @@ import {
   Bone,
   BonePhysicsConfig,
   EasingType,
+  EyeBlinkConfig,
   FacialExpression,
   IKChain,
   LipSyncConfig,
@@ -15,7 +16,10 @@ import {
   RigMesh,
   SerializedProject,
   SkinningMethod,
+  StageConfig,
+  StorySegment,
   StudioMode,
+  TimelineMode,
   Vec2,
   VertexWeight,
   ViewportOptions,
@@ -60,6 +64,16 @@ import {
   extractVisemesFromAudioBuffer,
   sampleMouthSkinColor,
 } from './engine/lipSync';
+import {
+  createDefaultEyeBlinkConfig,
+  evaluateBlinkClosure,
+  sampleEyeSkinColor,
+} from './engine/eyeBlink';
+import {
+  evaluateStoryAtTime,
+  resolveStoryTimeline,
+} from './engine/storySequencer';
+import { createDefaultStageConfig } from './engine/stageRenderer';
 import {
   clearAutosaveProject,
   downloadProjectFile,
@@ -203,6 +217,18 @@ export default function App() {
     openness: 0,
   });
 
+  // Eye-blink, Multi-clip Story Sequencer, and Stage/Aspect-Ratio state
+  const [eyeBlink, setEyeBlink] = useState<EyeBlinkConfig>(() => createDefaultEyeBlinkConfig());
+  const [blinkElapsed, setBlinkElapsed] = useState(0);
+  const [testBlinkClosure, setTestBlinkClosure] = useState(0);
+  const testBlinkRafRef = useRef<number | null>(null);
+
+  const [timelineMode, setTimelineMode] = useState<TimelineMode>('clip');
+  const [storySegments, setStorySegments] = useState<StorySegment[]>([]);
+
+  const [stageConfig, setStageConfig] = useState<StageConfig>(() => createDefaultStageConfig());
+  const [stageBgImageEl, setStageBgImageEl] = useState<HTMLImageElement | null>(null);
+
   const physicsSimRef = useRef(new BonePhysicsSimulator());
   const toastTimerRef = useRef<number | null>(null);
 
@@ -312,6 +338,19 @@ export default function App() {
           proj.clips && proj.clips.length > 0 ? proj.clips : [proj.clip];
         setClips(restoredClips);
         setClip(proj.clip);
+        setEyeBlink(
+          proj.eyeBlink ??
+            createDefaultEyeBlinkConfig(
+              sampleEyeSkinColor(proc, proj.bones.find((b) => b.id === 'head'))
+            )
+        );
+        setStorySegments(
+          proj.storySegments && proj.storySegments.length > 0
+            ? proj.storySegments
+            : [{ id: `seg_${Date.now().toString(36)}`, clipId: proj.clip.id, transitionDuration: 0.18 }]
+        );
+        setStageConfig(proj.stageConfig ?? createDefaultStageConfig());
+        setTimelineMode('clip');
         setCurrentTime(0);
         setSelectedBoneId(proj.bones[0]?.id ?? null);
         setSelectedIKId(proj.ikChains[0]?.id ?? null);
@@ -364,10 +403,17 @@ export default function App() {
         setViewport((v) => ({ ...v, zoom: 1, pan: { x: 0, y: 0 } }));
 
         const initialClip = buildPresetClip('wave', rigBones, proc.bbox.height, 30);
-        const sampledSkin = sampleMouthSkinColor(proc, rigBones.find((b) => b.id === 'head'));
+        const headBone = rigBones.find((b) => b.id === 'head');
+        const sampledSkin = sampleMouthSkinColor(proc, headBone);
+        const sampledEyeSkin = sampleEyeSkinColor(proc, headBone);
         initialClip.lipSync = createDefaultLipSyncConfig(sampledSkin, initialClip.duration);
+        setEyeBlink(createDefaultEyeBlinkConfig(sampledEyeSkin));
         setClips([initialClip]);
         setClip(initialClip);
+        setStorySegments([
+          { id: `seg_${Date.now().toString(36)}`, clipId: initialClip.id, transitionDuration: 0.18 },
+        ]);
+        setTimelineMode('clip');
         setCurrentTime(0);
         setSelectedKeyframeId(initialClip.keyframes[0]?.id ?? null);
         setPose(
@@ -424,6 +470,9 @@ export default function App() {
       ikChains,
       clip,
       clips: clips.length > 0 ? clips : [clip],
+      eyeBlink,
+      storySegments,
+      stageConfig,
     };
   }, [
     processedImage,
@@ -436,6 +485,9 @@ export default function App() {
     ikChains,
     clip,
     clips,
+    eyeBlink,
+    storySegments,
+    stageConfig,
   ]);
 
   // Keep active clip edits synchronized inside the clips list
@@ -467,9 +519,37 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [buildSerializedProject, isLoading, processedImage, mesh]);
 
-  // Real-time playback + live spring-physics loop
+  // Decode stage background image whenever bgImageDataUrl changes
+  useEffect(() => {
+    if (!stageConfig.bgImageDataUrl) {
+      setStageBgImageEl(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (!cancelled) setStageBgImageEl(img);
+    };
+    img.onerror = () => {
+      if (!cancelled) setStageBgImageEl(null);
+    };
+    img.src = stageConfig.bgImageDataUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [stageConfig.bgImageDataUrl]);
+
+  // Resolve multi-clip Story Sequence
+  const resolvedStory = useMemo(
+    () => resolveStoryTimeline(storySegments, clips.length > 0 ? clips : [clip], clip),
+    [storySegments, clips, clip]
+  );
+
+  // Real-time playback + live spring-physics + natural blink loop
   const playTimeRef = useRef(currentTime);
   playTimeRef.current = currentTime;
+  const blinkElapsedRef = useRef(blinkElapsed);
+  blinkElapsedRef.current = blinkElapsed;
   const latestPoseRef = useRef(pose);
   latestPoseRef.current = pose;
 
@@ -488,6 +568,7 @@ export default function App() {
 
     let rafId = 0;
     let lastTs = performance.now();
+    const activeTotalDur = timelineMode === 'story' ? resolvedStory.totalDuration : clip.duration;
 
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
@@ -497,17 +578,26 @@ export default function App() {
 
       if (isPlaying) {
         let nextT = playTimeRef.current + dt;
-        if (nextT >= clip.duration) {
+        if (nextT >= activeTotalDur) {
           if (loop) {
-            nextT = nextT % clip.duration;
+            nextT = nextT % Math.max(0.1, activeTotalDur);
           } else {
-            nextT = clip.duration;
+            nextT = activeTotalDur;
             setIsPlaying(false);
           }
         }
         playTimeRef.current = nextT;
         setCurrentTime(nextT);
-        activeBasePose = evaluateClipAtTime(clip, nextT, bones);
+
+        // Continuous monotonic blink clock so natural blinks don't cut off on short loop boundaries
+        const nextBlinkT = blinkElapsedRef.current + dt;
+        blinkElapsedRef.current = nextBlinkT;
+        setBlinkElapsed(nextBlinkT);
+
+        activeBasePose =
+          timelineMode === 'story'
+            ? evaluateStoryAtTime(resolvedStory, nextT, bones).pose
+            : evaluateClipAtTime(clip, nextT, bones);
         latestPoseRef.current = activeBasePose;
         setPose(activeBasePose);
       }
@@ -524,7 +614,17 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, clip, loop, bones, mode, physicsEnabledGlobal, hasAnyPhysicsBone]);
+  }, [
+    isPlaying,
+    clip,
+    timelineMode,
+    resolvedStory,
+    loop,
+    bones,
+    mode,
+    physicsEnabledGlobal,
+    hasAnyPhysicsBone,
+  ]);
 
   // Synchronized playback of uploaded lip-sync audio with timeline Play/Pause
   useEffect(() => {
@@ -568,10 +668,11 @@ export default function App() {
     return stopAudio;
   }, [isPlaying, clip.lipSync?.enabled, clip.lipSync?.source, clip.lipSync?.audioFileName, loop]);
 
-  // Clean up microphone & audio contexts on unmount
+  // Clean up microphone, blink animation, & audio contexts on unmount
   useEffect(() => {
     return () => {
       if (micRafRef.current) cancelAnimationFrame(micRafRef.current);
+      if (testBlinkRafRef.current) cancelAnimationFrame(testBlinkRafRef.current);
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
       micCtxRef.current?.close().catch(() => {});
       playbackAudioCtxRef.current?.close().catch(() => {});
@@ -581,20 +682,36 @@ export default function App() {
     };
   }, []);
 
+  // Resolve active display clip (switches automatically per segment in Story Mode)
+  const storyEvalAtNow = useMemo(() => {
+    if (timelineMode !== 'story') return null;
+    return evaluateStoryAtTime(resolvedStory, currentTime, bones);
+  }, [timelineMode, resolvedStory, currentTime, bones]);
+
+  const displayClip = storyEvalAtNow ? storyEvalAtNow.activeClip : clip;
+  const displayLocalTime = storyEvalAtNow ? storyEvalAtNow.localTime : currentTime;
+
   // Resolve active Lip-Sync config & current frame viseme
   const activeLipSync: LipSyncConfig = useMemo(() => {
-    if (clip.lipSync) return clip.lipSync;
+    if (displayClip.lipSync) return displayClip.lipSync;
     const skin = sampleMouthSkinColor(processedImage, bones.find((b) => b.id === 'head'));
-    return createDefaultLipSyncConfig(skin, clip.duration);
-  }, [clip.lipSync, clip.duration, processedImage, bones]);
+    return createDefaultLipSyncConfig(skin, displayClip.duration);
+  }, [displayClip.lipSync, displayClip.duration, processedImage, bones]);
 
   const activeVisemeState = useMemo(() => {
     if (!activeLipSync.enabled) return { viseme: 'closed' as Viseme, openness: 0 };
     if (activeLipSync.source === 'mic' && micActive) {
       return micViseme;
     }
-    return evaluateVisemeAtTime(activeLipSync, currentTime, clip.duration);
-  }, [activeLipSync, micActive, micViseme, currentTime, clip.duration]);
+    return evaluateVisemeAtTime(activeLipSync, displayLocalTime, displayClip.duration);
+  }, [activeLipSync, micActive, micViseme, displayLocalTime, displayClip.duration]);
+
+  const activeBlinkClosure = useMemo(() => {
+    const autoClosure = eyeBlink.enabled
+      ? evaluateBlinkClosure(eyeBlink, isPlaying ? blinkElapsed : currentTime)
+      : 0;
+    return Math.max(autoClosure, testBlinkClosure);
+  }, [eyeBlink, isPlaying, blinkElapsed, currentTime, testBlinkClosure]);
 
   // Compute deformed world bones & mesh vertices (using Dual-Quaternion or LBS)
   const activeRenderPose = useMemo(() => {
@@ -1036,6 +1153,12 @@ export default function App() {
 
   const handleSeek = (t: number) => {
     setIsPlaying(false);
+    if (timelineMode === 'story') {
+      const clamped = Math.max(0, Math.min(resolvedStory.totalDuration, t));
+      setCurrentTime(clamped);
+      setPose(evaluateStoryAtTime(resolvedStory, clamped, bones).pose);
+      return;
+    }
     const clamped = Math.max(0, Math.min(clip.duration, t));
     setCurrentTime(clamped);
     setPose(evaluateClipAtTime(clip, clamped, bones));
@@ -1171,6 +1294,12 @@ export default function App() {
     pushHistory();
     const remaining = clips.filter((c) => c.id !== clipId);
     setClips(remaining);
+    setStorySegments((prev) => {
+      const kept = prev.filter((s) => s.clipId !== clipId);
+      return kept.length > 0
+        ? kept
+        : [{ id: `seg_${Date.now().toString(36)}`, clipId: remaining[0].id, transitionDuration: 0.18 }];
+    });
     if (clip.id === clipId && remaining[0]) {
       setClip(remaining[0]);
       setCurrentTime(0);
@@ -1178,6 +1307,64 @@ export default function App() {
       setPose(evaluateClipAtTime(remaining[0], 0, bones));
     }
     showToast('Klip animasi dihapus.');
+  };
+
+  const handleChangeTimelineMode = (nextMode: TimelineMode) => {
+    setIsPlaying(false);
+    setTimelineMode(nextMode);
+    setCurrentTime(0);
+    if (nextMode === 'story') {
+      setPose(evaluateStoryAtTime(resolvedStory, 0, bones).pose);
+    } else {
+      setPose(evaluateClipAtTime(clip, 0, bones));
+    }
+  };
+
+  const handleAddStorySegment = (clipId: string) => {
+    const target = clips.find((c) => c.id === clipId) ?? clip;
+    const newSeg: StorySegment = {
+      id: `seg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      clipId: target.id,
+      transitionDuration: 0.18,
+    };
+    setStorySegments((prev) => [...prev, newSeg]);
+    showToast(`"${target.name}" ditambahkan ke rangkaian cerita.`);
+  };
+
+  const handleRemoveStorySegment = (segmentId: string) => {
+    setStorySegments((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((s) => s.id !== segmentId);
+    });
+    setCurrentTime(0);
+  };
+
+  const handleMoveStorySegment = (segmentId: string, direction: -1 | 1) => {
+    setStorySegments((prev) => {
+      const idx = prev.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return prev;
+      const targetIdx = idx + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(targetIdx, 0, moved);
+      return copy;
+    });
+  };
+
+  const handleChainAllClipsToStory = () => {
+    const allClips = clips.length > 0 ? clips : [clip];
+    const chained: StorySegment[] = allClips.map((c, idx) => ({
+      id: `seg_all_${Date.now().toString(36)}_${idx}`,
+      clipId: c.id,
+      transitionDuration: 0.18,
+    }));
+    setStorySegments(chained);
+    setTimelineMode('story');
+    setCurrentTime(0);
+    setMode('animate');
+    setIsPlaying(true);
+    showToast(`${chained.length} klip dirangkai menjadi satu cerita utuh.`);
   };
 
   const handleChangeExpression = (expression: FacialExpression) => {
@@ -1352,6 +1539,83 @@ export default function App() {
     showToast(`Warna kulit mulut diambil: RGB(${skin.join(', ')})`);
   };
 
+  const handleUpdateEyeBlink = (partial: Partial<EyeBlinkConfig>) => {
+    setEyeBlink((prev) => ({ ...prev, ...partial }));
+  };
+
+  const handleResampleEyeSkin = () => {
+    const skin = sampleEyeSkinColor(
+      processedImage,
+      bones.find((b) => b.id === 'head'),
+      eyeBlink.eyeOffsetY,
+      eyeBlink.eyeSpacing
+    );
+    setEyeBlink((prev) => ({ ...prev, skinColor: skin }));
+    showToast(`Warna kulit kelopak mata diambil: RGB(${skin.join(', ')})`);
+  };
+
+  const handleTestBlink = () => {
+    if (testBlinkRafRef.current) cancelAnimationFrame(testBlinkRafRef.current);
+    setMode('animate');
+    const start = performance.now();
+    const dur = 260;
+    const step = (now: number) => {
+      const elapsed = now - start;
+      if (elapsed >= dur) {
+        setTestBlinkClosure(0);
+        testBlinkRafRef.current = null;
+        return;
+      }
+      const p = elapsed / dur;
+      const val = p < 0.3 ? p / 0.3 : p < 0.52 ? 1 : 1 - (p - 0.52) / 0.48;
+      setTestBlinkClosure(Math.max(0, Math.min(1, val)));
+      testBlinkRafRef.current = requestAnimationFrame(step);
+    };
+    testBlinkRafRef.current = requestAnimationFrame(step);
+  };
+
+  const handleUpdateStageConfig = (partial: Partial<StageConfig>) => {
+    setStageConfig((prev) => ({ ...prev, ...partial }));
+  };
+
+  const handleUploadStageBgImage = async (file: File) => {
+    try {
+      const objUrl = URL.createObjectURL(file);
+      const img = await loadImageElement(objUrl);
+      URL.revokeObjectURL(objUrl);
+
+      // Resize large backdrops cleanly to max 1440px so auto-save & exports stay snappy
+      const maxDim = 1440;
+      const sc = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.max(2, Math.round(img.naturalWidth * sc));
+      c.height = Math.max(2, Math.round(img.naturalHeight * sc));
+      c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
+      const dataUrl = c.toDataURL('image/jpeg', 0.88);
+
+      setStageConfig((prev) => ({
+        ...prev,
+        bgType: 'image',
+        bgImageDataUrl: dataUrl,
+        bgImageName: file.name,
+      }));
+      setMode('animate');
+      showToast(`Gambar latar "${file.name}" dipasang ke panggung.`);
+    } catch {
+      showToast('Gagal memuat gambar latar belakang.');
+    }
+  };
+
+  const handleClearStageBgImage = () => {
+    setStageConfig((prev) => ({
+      ...prev,
+      bgType: prev.bgType === 'image' ? 'transparent' : prev.bgType,
+      bgImageDataUrl: null,
+      bgImageName: null,
+    }));
+    showToast('Gambar latar panggung dihapus.');
+  };
+
   const handleDeleteSelectedKeyframe = () => {
     if (!selectedKeyframeId || clip.keyframes.length <= 1) return;
     pushHistory();
@@ -1500,10 +1764,14 @@ export default function App() {
             selectedIKId={selectedIKId}
             viewport={viewport}
             brush={brush}
-            expression={clip.expression}
-            animationPhase={currentTime / Math.max(0.1, clip.duration)}
+            expression={displayClip.expression}
+            animationPhase={displayLocalTime / Math.max(0.1, displayClip.duration)}
             lipSync={activeLipSync}
             activeViseme={activeVisemeState}
+            eyeBlink={eyeBlink}
+            blinkClosure={activeBlinkClosure}
+            stageConfig={stageConfig}
+            stageBgImageEl={stageBgImageEl}
             eyedropperActive={eyedropperActive}
             isLoading={isLoading}
             canUndo={past.length > 0}
@@ -1547,6 +1815,8 @@ export default function App() {
           lipSync={activeLipSync}
           activeViseme={activeVisemeState.viseme}
           micActive={micActive}
+          eyeBlink={eyeBlink}
+          stageConfig={stageConfig}
           currentTime={currentTime}
           selectedKeyframeId={selectedKeyframeId}
           onUploadFile={handleUploadFile}
@@ -1619,20 +1889,31 @@ export default function App() {
           onUploadLipSyncAudio={handleUploadLipSyncAudio}
           onToggleMicLipSync={handleToggleMicLipSync}
           onResampleMouthSkin={handleResampleMouthSkin}
+          onUpdateEyeBlink={handleUpdateEyeBlink}
+          onResampleEyeSkin={handleResampleEyeSkin}
+          onTestBlink={handleTestBlink}
+          onUpdateStageConfig={handleUpdateStageConfig}
+          onUploadStageBgImage={handleUploadStageBgImage}
+          onClearStageBgImage={handleClearStageBgImage}
           onChangeSelectedKeyframeEasing={handleChangeSelectedKeyframeEasing}
           onApplyPreset={handleApplyPreset}
         />
       </div>
 
       <TimelineDock
+        timelineMode={timelineMode}
         clip={clip}
         clips={clips.length > 0 ? clips : [clip]}
+        storySegments={storySegments}
+        resolvedStory={resolvedStory}
+        activeStorySegmentId={storyEvalAtNow?.activeSegmentId ?? null}
         currentTime={currentTime}
         isPlaying={isPlaying}
         loop={loop}
         autoKey={autoKey}
         onionSkin={viewport.onionSkin}
         selectedKeyframeId={selectedKeyframeId}
+        onChangeTimelineMode={handleChangeTimelineMode}
         onTogglePlay={() => {
           if (mode !== 'animate') setMode('animate');
           setIsPlaying((p) => !p);
@@ -1659,6 +1940,10 @@ export default function App() {
         onApplyPreset={handleApplyPreset}
         onSelectClip={handleSelectClip}
         onDeleteClip={handleDeleteClip}
+        onAddStorySegment={handleAddStorySegment}
+        onRemoveStorySegment={handleRemoveStorySegment}
+        onMoveStorySegment={handleMoveStorySegment}
+        onChainAllClipsToStory={handleChainAllClipsToStory}
       />
 
       {processedImage && mesh && (
@@ -1668,9 +1953,15 @@ export default function App() {
           image={processedImage}
           mesh={mesh}
           bones={bones}
+          ikChains={ikChains}
           clip={clip}
+          resolvedStory={resolvedStory}
+          timelineMode={timelineMode}
           skinningMethod={skinningMethod}
           physicsEnabledGlobal={physicsEnabledGlobal}
+          eyeBlink={eyeBlink}
+          stageConfig={stageConfig}
+          stageBgImageEl={stageBgImageEl}
           audioBuffer={lipSyncAudioBufferRef.current}
           onExportComplete={(msg) => showToast(msg)}
         />

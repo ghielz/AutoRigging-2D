@@ -138,5 +138,8 @@ export async function readProjectFile(file: File): Promise<SerializedProject> {
     ikChains: parsed.ikChains ?? [],
     clip,
     clips,
+    eyeBlink: parsed.eyeBlink,
+    storySegments: parsed.storySegments,
+    stageConfig: parsed.stageConfig,
   };
 }

@@ -14,6 +14,8 @@ export type Viseme = 'closed' | 'A' | 'I' | 'U' | 'E' | 'O';
 
 export type LipSyncSource = 'text' | 'audio' | 'mic';
 
+export type MouthStyle = '3d_chibi' | 'fangs' | 'anime_2d' | 'cat';
+
 export interface VisemeKey {
   time: number; // seconds
   viseme: Viseme;
@@ -23,6 +25,7 @@ export interface VisemeKey {
 export interface LipSyncConfig {
   enabled: boolean;
   source: LipSyncSource;
+  mouthStyle?: MouthStyle;
   scriptText: string;
   speechRate: number; // 0.6..1.6
   mouthOffsetX: number; // fraction of head length (-0.25..0.25)
@@ -174,20 +177,58 @@ export interface ViewportOptions {
   pan: Vec2;
 }
 
+export type EyeBlinkStyle = 'auto' | 'natural' | 'happy';
+
+export interface EyeBlinkConfig {
+  enabled: boolean;
+  interval: number; // seconds between blinks (1.6..6.0)
+  doubleBlink: boolean;
+  style: EyeBlinkStyle;
+  eyeOffsetY: number; // fraction of head length (-0.28..0.16)
+  eyeSpacing: number; // half distance between eyes in head length fraction (0.10..0.38)
+  eyeScale: number; // 0.55..1.65
+  skinColor: [number, number, number];
+}
+
+export interface StorySegment {
+  id: string;
+  clipId: string;
+  transitionDuration: number; // seconds smooth blend into next segment (0..0.4)
+}
+
+export type TimelineMode = 'clip' | 'story';
+
+export type AspectRatioPreset = 'auto' | '1:1' | '9:16' | '16:9';
+
+export type StageBgType = 'transparent' | 'dark' | 'sunset' | 'cyber' | 'pastel' | 'green' | 'image';
+
+export interface StageConfig {
+  aspectRatio: AspectRatioPreset;
+  bgType: StageBgType;
+  bgImageDataUrl: string | null;
+  bgImageName: string | null;
+  bgFit: 'cover' | 'contain';
+  charScale: number; // 0.55..1.45
+  charOffsetY: number; // -0.35..0.35
+}
+
 export type ExportFormat =
   | 'gif'
   | 'webm'
   | 'mp4'
   | 'spritesheet'
   | 'png_sequence'
-  | 'html_runtime';
+  | 'html_runtime'
+  | 'rig_json';
 
 export interface ExportSettings {
   format: ExportFormat;
   fps: number;
   scale: number; // 0.5 | 0.75 | 1
-  background: 'transparent' | 'dark' | 'green' | 'custom';
+  background: 'transparent' | 'stage' | 'dark' | 'green' | 'custom';
   customColor: string;
+  aspectRatio: AspectRatioPreset;
+  exportScope: 'clip' | 'story';
   spriteColumns: number; // 0 = auto square grid, or fixed columns
   includeSpriteMeta: boolean;
 }
@@ -206,4 +247,7 @@ export interface SerializedProject {
   ikChains: IKChain[];
   clip: AnimationClip;
   clips?: AnimationClip[];
+  eyeBlink?: EyeBlinkConfig;
+  storySegments?: StorySegment[];
+  stageConfig?: StageConfig;
 }

@@ -14,22 +14,26 @@ import {
 import {
   Bone,
   ComputedBoneWorld,
+  EyeBlinkConfig,
   FacialExpression,
   IKChain,
   LipSyncConfig,
   PoseState,
   ProcessedImage,
   RigMesh,
+  StageConfig,
   StudioMode,
   Vec2,
   ViewportOptions,
   Viseme,
   WeightBrushSettings,
 } from '../types/rig';
+import { drawEyeBlink } from '../engine/eyeBlink';
 import { drawFacialExpression } from '../engine/expressionRenderer';
 import { drawLipSyncMouth } from '../engine/lipSync';
 import { getIKHandleWorldPos } from '../engine/ikSolver';
 import { getVertexWeightForBone } from '../engine/skinning';
+import { computeViewportStageFrame, drawStageBackground } from '../engine/stageRenderer';
 import { WebGLMeshRenderer } from '../engine/webglRenderer';
 
 interface ViewportCanvasProps {
@@ -51,6 +55,10 @@ interface ViewportCanvasProps {
   animationPhase: number;
   lipSync?: LipSyncConfig;
   activeViseme: { viseme: Viseme; openness: number };
+  eyeBlink?: EyeBlinkConfig;
+  blinkClosure: number;
+  stageConfig: StageConfig;
+  stageBgImageEl: HTMLImageElement | null;
   eyedropperActive: boolean;
   isLoading: boolean;
   canUndo: boolean;
@@ -144,6 +152,10 @@ export function ViewportCanvas({
   animationPhase,
   lipSync,
   activeViseme,
+  eyeBlink,
+  blinkClosure,
+  stageConfig,
+  stageBgImageEl,
   eyedropperActive,
   isLoading,
   canUndo,
@@ -167,6 +179,7 @@ export function ViewportCanvas({
   onDropFile,
 }: ViewportCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebGLMeshRenderer | null>(null);
@@ -248,12 +261,17 @@ export function ViewportCanvas({
 
   useEffect(() => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const bgCanvas = bgCanvasRef.current;
     const glCanvas = glCanvasRef.current;
     const ovCanvas = overlayCanvasRef.current;
-    if (!glCanvas || !ovCanvas) return;
+    if (!bgCanvas || !glCanvas || !ovCanvas) return;
 
     const targetW = Math.round(size.width * dpr);
     const targetH = Math.round(size.height * dpr);
+    if (bgCanvas.width !== targetW || bgCanvas.height !== targetH) {
+      bgCanvas.width = targetW;
+      bgCanvas.height = targetH;
+    }
     if (glCanvas.width !== targetW || glCanvas.height !== targetH) {
       glCanvas.width = targetW;
       glCanvas.height = targetH;
@@ -261,6 +279,27 @@ export function ViewportCanvas({
     if (ovCanvas.width !== targetW || ovCanvas.height !== targetH) {
       ovCanvas.width = targetW;
       ovCanvas.height = targetH;
+    }
+
+    // 0. Stage backdrop behind WebGL character (in animate mode when aspect ratio or backdrop is active)
+    const bgCtx = bgCanvas.getContext('2d');
+    const stageFrame = computeViewportStageFrame(size.width, size.height, image, camera, stageConfig);
+    if (bgCtx) {
+      bgCtx.save();
+      bgCtx.scale(dpr, dpr);
+      bgCtx.clearRect(0, 0, size.width, size.height);
+      if (mode === 'animate' && stageFrame.active) {
+        drawStageBackground(
+          bgCtx,
+          stageFrame.x,
+          stageFrame.y,
+          stageFrame.width,
+          stageFrame.height,
+          stageConfig,
+          stageBgImageEl
+        );
+      }
+      bgCtx.restore();
     }
 
     // 1. WebGL deformed mesh pass (with optional Onion Skin prev/next ghost passes)
@@ -367,8 +406,20 @@ export function ViewportCanvas({
       }
     }
 
-    // Live facial emotion accents & head-tracked lip-sync mouth
+    // Live facial emotion accents, natural eye-blink, & head-tracked lip-sync mouth
     if (mode === 'animate') {
+      if (eyeBlink?.enabled && blinkClosure > 0.015) {
+        drawEyeBlink(
+          ctx,
+          worldBones.get('head'),
+          eyeBlink,
+          blinkClosure,
+          expression,
+          camera.offsetX,
+          camera.offsetY,
+          camera.scale
+        );
+      }
       if (expression !== 'neutral') {
         drawFacialExpression(
           ctx,
@@ -392,6 +443,33 @@ export function ViewportCanvas({
           camera.offsetY,
           camera.scale
         );
+      }
+
+      // Stage Aspect-Ratio Safe Frame Guide
+      if (stageFrame.active && stageConfig.aspectRatio !== 'auto') {
+        ctx.save();
+        // Subtle dim matte outside the framing crop box
+        ctx.fillStyle = 'rgba(7, 10, 16, 0.56)';
+        ctx.beginPath();
+        ctx.rect(0, 0, size.width, size.height);
+        ctx.rect(stageFrame.x, stageFrame.y, stageFrame.width, stageFrame.height);
+        ctx.fill('evenodd');
+
+        // Crisp purple safe-frame border + aspect label
+        ctx.strokeStyle = 'rgba(167, 139, 250, 0.78)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(stageFrame.x, stageFrame.y, stageFrame.width, stageFrame.height);
+        ctx.setLineDash([]);
+
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        const tag = `FRAME ${stageConfig.aspectRatio}`;
+        const tw = ctx.measureText(tag).width + 10;
+        ctx.fillStyle = 'rgba(17, 21, 30, 0.88)';
+        ctx.fillRect(stageFrame.x + 6, stageFrame.y + 6, tw, 18);
+        ctx.fillStyle = '#C4B5FD';
+        ctx.fillText(tag, stageFrame.x + 11, stageFrame.y + 18);
+        ctx.restore();
       }
     }
 
@@ -568,6 +646,11 @@ export function ViewportCanvas({
     animationPhase,
     lipSync,
     activeViseme,
+    eyeBlink,
+    blinkClosure,
+    stageConfig,
+    stageBgImageEl,
+    image,
     cursorScreen,
   ]);
 
@@ -828,6 +911,7 @@ export function ViewportCanvas({
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleDrop}
     >
+      <canvas ref={bgCanvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
       <canvas ref={glCanvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
       <canvas ref={overlayCanvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
 

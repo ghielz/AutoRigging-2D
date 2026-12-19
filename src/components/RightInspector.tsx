@@ -18,6 +18,8 @@ import {
   Volume2,
   FileAudio,
   MessageSquareText,
+  Eye,
+  Monitor,
 } from 'lucide-react';
 import {
   AnimationClip,
@@ -25,6 +27,8 @@ import {
   Bone,
   BonePhysicsConfig,
   EasingType,
+  EyeBlinkConfig,
+  EyeBlinkStyle,
   FacialExpression,
   IKChain,
   LipSyncConfig,
@@ -35,12 +39,15 @@ import {
   ProcessedImage,
   RigMesh,
   SkinningMethod,
+  StageConfig,
   StudioMode,
   Viseme,
   WeightBrushSettings,
 } from '../types/rig';
 import { EXPRESSION_LABELS } from '../engine/expressionRenderer';
+import { MOUTH_STYLE_OPTIONS } from '../engine/lipSync';
 import { DEFAULT_BONE_PHYSICS } from '../engine/physics';
+import { ASPECT_RATIO_OPTIONS, STAGE_BG_OPTIONS } from '../engine/stageRenderer';
 import { ANIMATION_PRESETS } from '../engine/timeline';
 
 interface RightInspectorProps {
@@ -62,6 +69,8 @@ interface RightInspectorProps {
   lipSync: LipSyncConfig;
   activeViseme: Viseme;
   micActive: boolean;
+  eyeBlink: EyeBlinkConfig;
+  stageConfig: StageConfig;
   currentTime: number;
   selectedKeyframeId: string | null;
   onUploadFile: (file: File) => void;
@@ -99,6 +108,12 @@ interface RightInspectorProps {
   onUploadLipSyncAudio: (file: File) => void;
   onToggleMicLipSync: () => void;
   onResampleMouthSkin: () => void;
+  onUpdateEyeBlink: (next: Partial<EyeBlinkConfig>) => void;
+  onResampleEyeSkin: () => void;
+  onTestBlink: () => void;
+  onUpdateStageConfig: (next: Partial<StageConfig>) => void;
+  onUploadStageBgImage: (file: File) => void;
+  onClearStageBgImage: () => void;
   onChangeSelectedKeyframeEasing: (easing: EasingType) => void;
   onApplyPreset: (presetId: string) => void;
 }
@@ -140,6 +155,8 @@ export function RightInspector({
   lipSync,
   activeViseme,
   micActive,
+  eyeBlink,
+  stageConfig,
   selectedKeyframeId,
   onUploadFile,
   onLoadSample,
@@ -176,11 +193,18 @@ export function RightInspector({
   onUploadLipSyncAudio,
   onToggleMicLipSync,
   onResampleMouthSkin,
+  onUpdateEyeBlink,
+  onResampleEyeSkin,
+  onTestBlink,
+  onUpdateStageConfig,
+  onUploadStageBgImage,
+  onClearStageBgImage,
   onChangeSelectedKeyframeEasing,
   onApplyPreset,
 }: RightInspectorProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const stageBgInputRef = useRef<HTMLInputElement | null>(null);
   const selectedBone = bones.find((b) => b.id === selectedBoneId) ?? bones[0] ?? null;
   const relatedIK = selectedBone
     ? ikChains.find((c) => c.boneIds.includes(selectedBone.id)) ?? null
@@ -215,6 +239,17 @@ export function RightInspector({
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) onUploadLipSyncAudio(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={stageBgInputRef}
+        type="file"
+        accept="image/png,image/webp,image/jpeg"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onUploadStageBgImage(f);
           e.target.value = '';
         }}
       />
@@ -930,6 +965,30 @@ export function RightInspector({
                   ))}
                 </div>
 
+                {/* Mouth Style Selector */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] text-[#94A3B8]">Gaya Mulut</div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {MOUTH_STYLE_OPTIONS.map((opt) => {
+                      const active = (lipSync.mouthStyle ?? '3d_chibi') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onUpdateLipSync({ mouthStyle: opt.id })}
+                          className={`py-1.5 px-2 text-[11px] font-medium rounded border transition-colors truncate ${
+                            active
+                              ? 'bg-[#F472B6]/20 border-[#F472B6] text-[#FBCFE8]'
+                              : 'bg-[#11151E] border-[#273043] text-[#94A3B8] hover:text-[#F1F5F9]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Source-specific controls */}
                 {lipSync.source === 'text' && (
                   <div className="space-y-2">
@@ -1101,6 +1160,289 @@ export function RightInspector({
                       Auto warna kulit
                     </button>
                   </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Kedip Mata Otomatis Section */}
+          <div className="pt-3 border-t border-[#273043] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold text-[#F1F5F9] inline-flex items-center gap-1.5">
+                <Eye className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>Kedip Mata Otomatis</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => onUpdateEyeBlink({ enabled: !eyeBlink.enabled })}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                  eyeBlink.enabled
+                    ? 'bg-[#38BDF8]/20 text-[#38BDF8]'
+                    : 'bg-[#11151E] text-[#64748B]'
+                }`}
+              >
+                {eyeBlink.enabled ? 'Aktif' : 'Mati'}
+              </button>
+            </div>
+
+            {eyeBlink.enabled && (
+              <div className="space-y-2.5">
+                {/* Blink Style */}
+                <div className="grid grid-cols-3 gap-1 p-1 bg-[#11151E] rounded-md">
+                  {(
+                    [
+                      { id: 'auto', label: 'Ekspresi' },
+                      { id: 'natural', label: 'Natural' },
+                      { id: 'happy', label: 'Senyum ^ ^' },
+                    ] as { id: EyeBlinkStyle; label: string }[]
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => onUpdateEyeBlink({ style: st.id })}
+                      className={`py-1 text-[11px] font-medium rounded transition-colors ${
+                        eyeBlink.style === st.id
+                          ? 'bg-[#1F2636] text-[#F1F5F9]'
+                          : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] mb-0.5">
+                    <span className="text-[#94A3B8]">Interval Kedip</span>
+                    <span className="font-mono tabular-nums text-[#F1F5F9]">
+                      {eyeBlink.interval.toFixed(1)} dtk
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={16}
+                    max={60}
+                    step={2}
+                    value={Math.round(eyeBlink.interval * 10)}
+                    onChange={(e) => onUpdateEyeBlink({ interval: Number(e.target.value) / 10 })}
+                    className="w-full studio-slider"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="flex justify-between text-[11px] mb-0.5">
+                      <span className="text-[#94A3B8]">Posisi Y</span>
+                      <span className="font-mono tabular-nums text-[#F1F5F9]">
+                        {Math.round(eyeBlink.eyeOffsetY * 100)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-24}
+                      max={14}
+                      value={Math.round(eyeBlink.eyeOffsetY * 100)}
+                      onChange={(e) =>
+                        onUpdateEyeBlink({ eyeOffsetY: Number(e.target.value) / 100 })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[11px] mb-0.5">
+                      <span className="text-[#94A3B8]">Jarak Mata</span>
+                      <span className="font-mono tabular-nums text-[#F1F5F9]">
+                        {Math.round(eyeBlink.eyeSpacing * 100)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={12}
+                      max={34}
+                      value={Math.round(eyeBlink.eyeSpacing * 100)}
+                      onChange={(e) =>
+                        onUpdateEyeBlink({ eyeSpacing: Number(e.target.value) / 100 })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] mb-0.5">
+                    <span className="text-[#94A3B8]">Ukuran Kelopak</span>
+                    <span className="font-mono tabular-nums text-[#F1F5F9]">
+                      {Math.round(eyeBlink.eyeScale * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={60}
+                    max={155}
+                    value={Math.round(eyeBlink.eyeScale * 100)}
+                    onChange={(e) => onUpdateEyeBlink({ eyeScale: Number(e.target.value) / 100 })}
+                    className="w-full studio-slider"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <label className="flex items-center gap-1.5 text-[11px] text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={eyeBlink.doubleBlink}
+                      onChange={(e) => onUpdateEyeBlink({ doubleBlink: e.target.checked })}
+                      className="accent-[#38BDF8]"
+                    />
+                    <span>Kedip ganda</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onTestBlink}
+                      className="text-[11px] text-[#38BDF8] hover:underline whitespace-nowrap"
+                    >
+                      Tes Kedip
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onResampleEyeSkin}
+                      className="text-[11px] text-[#60A5FA] hover:underline whitespace-nowrap"
+                      title="Ambil ulang warna kulit wajah di sekitar area mata"
+                    >
+                      Auto kulit
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Panggung & Rasio Layar Section */}
+          <div className="pt-3 border-t border-[#273043] space-y-2.5">
+            <h3 className="text-xs font-semibold text-[#F1F5F9] inline-flex items-center gap-1.5">
+              <Monitor className="w-3.5 h-3.5 text-[#A78BFA]" />
+              <span>Panggung & Rasio Layar</span>
+            </h3>
+
+            {/* Aspect Ratio Presets */}
+            <div className="grid grid-cols-4 gap-1">
+              {ASPECT_RATIO_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateStageConfig({ aspectRatio: opt.id })}
+                  className={`py-1.5 px-1 rounded border text-center transition-colors ${
+                    stageConfig.aspectRatio === opt.id
+                      ? 'bg-[#8B5CF6]/20 border-[#8B5CF6] text-[#F1F5F9]'
+                      : 'bg-[#11151E] border-[#273043] text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                  title={`${opt.label} (${opt.sub})`}
+                >
+                  <div className="text-[11px] font-mono font-semibold">{opt.label}</div>
+                  <div className="text-[9px] text-[#64748B] truncate">{opt.sub}</div>
+                </button>
+              ))}
+            </div>
+
+            {/* Stage Backdrop Swatches */}
+            <div className="space-y-1.5">
+              <span className="text-[11px] text-[#94A3B8] block">Latar Belakang Panggung</span>
+              <div className="grid grid-cols-6 gap-1.5">
+                {STAGE_BG_OPTIONS.map((bg) => (
+                  <button
+                    key={bg.id}
+                    type="button"
+                    onClick={() => onUpdateStageConfig({ bgType: bg.id })}
+                    title={bg.label}
+                    className={`h-7 rounded border transition-all ${
+                      stageConfig.bgType === bg.id
+                        ? 'border-[#F1F5F9] ring-1 ring-[#8B5CF6]'
+                        : 'border-[#273043] hover:border-[#64748B]'
+                    }`}
+                    style={{ background: bg.previewCss }}
+                  />
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => stageBgInputRef.current?.click()}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                    stageConfig.bgType === 'image'
+                      ? 'bg-[#8B5CF6]/20 border-[#8B5CF6] text-[#F1F5F9]'
+                      : 'bg-[#1F2636] border-[#273043] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>{stageConfig.bgImageName ? 'Ganti Latar' : 'Unggah Latar'}</span>
+                </button>
+                {stageConfig.bgImageDataUrl && (
+                  <button
+                    type="button"
+                    onClick={onClearStageBgImage}
+                    className="p-1.5 rounded bg-[#11151E] border border-[#273043] text-[#94A3B8] hover:text-[#F87171]"
+                    title="Hapus gambar latar"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {stageConfig.bgImageName && stageConfig.bgType === 'image' && (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+                  <span className="truncate font-mono text-[#C4B5FD]">{stageConfig.bgImageName}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateStageConfig({
+                        bgFit: stageConfig.bgFit === 'cover' ? 'contain' : 'cover',
+                      })
+                    }
+                    className="text-[#60A5FA] hover:underline whitespace-nowrap"
+                  >
+                    {stageConfig.bgFit === 'cover' ? 'Isi Penuh' : 'Muat Utuh'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Character Scale & Vertical Framing inside Stage */}
+            {(stageConfig.aspectRatio !== 'auto' || stageConfig.bgType !== 'transparent') && (
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div>
+                  <div className="flex justify-between text-[11px] mb-0.5">
+                    <span className="text-[#94A3B8]">Skala Char</span>
+                    <span className="font-mono tabular-nums text-[#F1F5F9]">
+                      {Math.round(stageConfig.charScale * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={60}
+                    max={140}
+                    value={Math.round(stageConfig.charScale * 100)}
+                    onChange={(e) =>
+                      onUpdateStageConfig({ charScale: Number(e.target.value) / 100 })
+                    }
+                    className="w-full studio-slider"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] mb-0.5">
+                    <span className="text-[#94A3B8]">Posisi Y</span>
+                    <span className="font-mono tabular-nums text-[#F1F5F9]">
+                      {Math.round(stageConfig.charOffsetY * 100)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-25}
+                    max={25}
+                    value={Math.round(stageConfig.charOffsetY * 100)}
+                    onChange={(e) =>
+                      onUpdateStageConfig({ charOffsetY: Number(e.target.value) / 100 })
+                    }
+                    className="w-full studio-slider"
+                  />
                 </div>
               </div>
             )}
