@@ -3,6 +3,7 @@ import {
   AnimationClip,
   AspectRatioPreset,
   Bone,
+  CameraFxConfig,
   ExportSettings,
   EyeBlinkConfig,
   IKChain,
@@ -11,7 +12,13 @@ import {
   RigMesh,
   SkinningMethod,
   StageConfig,
+  SubtitleConfig,
 } from '../types/rig';
+import {
+  applyCameraToView,
+  drawDialogOverlay,
+  evaluateCameraTransform,
+} from './cinemaEffects';
 import { drawEyeBlink, evaluateBlinkClosure } from './eyeBlink';
 import { drawFacialExpression } from './expressionRenderer';
 import { drawLipSyncMouth, evaluateVisemeAtTime } from './lipSync';
@@ -47,6 +54,8 @@ export interface ExportContext {
   eyeBlink?: EyeBlinkConfig;
   stageConfig?: StageConfig;
   stageBgImageEl?: HTMLImageElement | null;
+  subtitleConfig?: SubtitleConfig;
+  cameraFx?: CameraFxConfig;
   audioBuffer?: AudioBuffer | null;
 }
 
@@ -169,55 +178,123 @@ function evaluateFrameWithOptionalPhysics(
   };
 }
 
-function renderFaceOverlays(
-  targetCtx: CanvasRenderingContext2D,
+function resolveExportDialogText(ctx: ExportContext, activeClip: AnimationClip): string {
+  const sub = ctx.subtitleConfig;
+  if (!sub || !sub.enabled) return '';
+  if (sub.syncWithLipSync) {
+    return activeClip.lipSync?.scriptText?.trim() || sub.customText || '';
+  }
+  return sub.customText || activeClip.lipSync?.scriptText || '';
+}
+
+function renderExportFrameToComposite(
+  compCtx: CanvasRenderingContext2D,
+  glCanvas: HTMLCanvasElement,
+  renderer: WebGLMeshRenderer,
   exportCtx: ExportContext,
+  settings: ExportSettings,
+  allowTransparent: boolean,
+  width: number,
+  height: number,
+  baseOffsetX: number,
+  baseOffsetY: number,
+  baseDrawScale: number,
   activeClip: AnimationClip,
   globalTime: number,
   localTime: number,
-  headBone: ReturnType<typeof computeWorldBones> extends Map<string, infer V> ? V | undefined : never,
-  offsetX: number,
-  offsetY: number,
-  drawScale: number
+  worldBones: ReturnType<typeof computeWorldBones>,
+  deformed: ReturnType<typeof deformMeshVertices>
 ): void {
+  const headBone = worldBones.get('head');
+  const phase = localTime / Math.max(0.1, activeClip.duration);
+  const frameRect = { x: 0, y: 0, width, height };
+  const headBaseScreen = headBone
+    ? {
+        x: ((headBone.head.x + headBone.tail.x) * 0.5) * baseDrawScale + baseOffsetX,
+        y: ((headBone.head.y + headBone.tail.y) * 0.5) * baseDrawScale + baseOffsetY,
+      }
+    : null;
+
+  const camFx = evaluateCameraTransform(
+    exportCtx.cameraFx,
+    phase,
+    globalTime,
+    frameRect,
+    headBaseScreen
+  );
+  const renderCam = applyCameraToView(baseOffsetX, baseOffsetY, baseDrawScale, camFx);
+
+  renderer.render(exportCtx.mesh, deformed, renderCam.offsetX, renderCam.offsetY, renderCam.scale, 1);
+
+  compCtx.save();
+  if (camFx.active && settings.background === 'stage') {
+    compCtx.clearRect(0, 0, width, height);
+    compCtx.save();
+    const bgZoom = 1 + (camFx.zoom - 1) * 0.72;
+    compCtx.translate(camFx.anchorX + camFx.dx * 0.65, camFx.anchorY + camFx.dy * 0.65);
+    compCtx.scale(bgZoom, bgZoom);
+    compCtx.translate(-camFx.anchorX, -camFx.anchorY);
+    fillBackground(compCtx, width, height, settings, allowTransparent, exportCtx);
+    compCtx.restore();
+  } else {
+    fillBackground(compCtx, width, height, settings, allowTransparent, exportCtx);
+  }
+  compCtx.drawImage(glCanvas, 0, 0);
+
   if (exportCtx.eyeBlink?.enabled) {
     const blinkClosure = evaluateBlinkClosure(exportCtx.eyeBlink, globalTime);
     if (blinkClosure > 0.015) {
       drawEyeBlink(
-        targetCtx,
+        compCtx,
         headBone,
         exportCtx.eyeBlink,
         blinkClosure,
         activeClip.expression,
-        offsetX,
-        offsetY,
-        drawScale
+        renderCam.offsetX,
+        renderCam.offsetY,
+        renderCam.scale
       );
     }
   }
   drawFacialExpression(
-    targetCtx,
+    compCtx,
     headBone,
     activeClip.expression,
-    localTime / Math.max(0.1, activeClip.duration),
-    offsetX,
-    offsetY,
-    drawScale
+    phase,
+    renderCam.offsetX,
+    renderCam.offsetY,
+    renderCam.scale
   );
   if (activeClip.lipSync?.enabled) {
     const vs = evaluateVisemeAtTime(activeClip.lipSync, localTime, activeClip.duration);
     drawLipSyncMouth(
-      targetCtx,
+      compCtx,
       headBone,
       activeClip.lipSync,
       vs.viseme,
       vs.openness,
       activeClip.expression,
-      offsetX,
-      offsetY,
-      drawScale
+      renderCam.offsetX,
+      renderCam.offsetY,
+      renderCam.scale
     );
   }
+  if (exportCtx.subtitleConfig?.enabled) {
+    drawDialogOverlay(
+      compCtx,
+      frameRect,
+      exportCtx.subtitleConfig,
+      resolveExportDialogText(exportCtx, activeClip),
+      localTime,
+      activeClip.duration,
+      activeClip.lipSync?.speechRate ?? 1.0,
+      headBone,
+      renderCam.offsetX,
+      renderCam.offsetY,
+      renderCam.scale
+    );
+  }
+  compCtx.restore();
 }
 
 function canvasToPngUint8Array(canvas: HTMLCanvasElement): Promise<Uint8Array> {
@@ -276,20 +353,23 @@ export async function exportAnimationToGif(
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
 
-    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
-
-    fillBackground(compCtx, width, height, settings, true, ctx);
-    compCtx.drawImage(glCanvas, 0, 0);
-    renderFaceOverlays(
+    renderExportFrameToComposite(
       compCtx,
+      glCanvas,
+      renderer,
       ctx,
+      settings,
+      true,
+      width,
+      height,
+      offsetX,
+      offsetY,
+      drawScale,
       activeClip,
       t,
       localTime,
-      worldBones.get('head'),
-      offsetX,
-      offsetY,
-      drawScale
+      worldBones,
+      deformed
     );
 
     const imgData = compCtx.getImageData(0, 0, width, height);
@@ -449,19 +529,23 @@ export async function exportAnimationToVideo(
     const { pose, activeClip, localTime } = evaluateFrameWithOptionalPhysics(ctx, t, dtSec, sim);
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
-    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
-    fillBackground(compCtx, width, height, settings, allowAlpha, ctx);
-    compCtx.drawImage(glCanvas, 0, 0);
-    renderFaceOverlays(
+    renderExportFrameToComposite(
       compCtx,
+      glCanvas,
+      renderer,
       ctx,
+      settings,
+      allowAlpha,
+      width,
+      height,
+      offsetX,
+      offsetY,
+      drawScale,
       activeClip,
       t,
       localTime,
-      worldBones.get('head'),
-      offsetX,
-      offsetY,
-      drawScale
+      worldBones,
+      deformed
     );
   };
 
@@ -578,20 +662,23 @@ export async function exportAnimationToSpriteSheet(
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
 
-    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
-
-    fillBackground(frameCtx, width, height, settings, true, ctx);
-    frameCtx.drawImage(glCanvas, 0, 0);
-    renderFaceOverlays(
+    renderExportFrameToComposite(
       frameCtx,
+      glCanvas,
+      renderer,
       ctx,
+      settings,
+      true,
+      width,
+      height,
+      offsetX,
+      offsetY,
+      drawScale,
       activeClip,
       t,
       localTime,
-      worldBones.get('head'),
-      offsetX,
-      offsetY,
-      drawScale
+      worldBones,
+      deformed
     );
 
     const col = f % cols;
@@ -687,20 +774,23 @@ export async function exportAnimationToPngSequenceZip(
     const worldBones = computeWorldBones(ctx.bones, pose);
     const deformed = deformMeshVertices(ctx.mesh, ctx.bones, worldBones, ctx.skinningMethod);
 
-    renderer.render(ctx.mesh, deformed, offsetX, offsetY, drawScale, 1);
-
-    fillBackground(compCtx, width, height, settings, true, ctx);
-    compCtx.drawImage(glCanvas, 0, 0);
-    renderFaceOverlays(
+    renderExportFrameToComposite(
       compCtx,
+      glCanvas,
+      renderer,
       ctx,
+      settings,
+      true,
+      width,
+      height,
+      offsetX,
+      offsetY,
+      drawScale,
       activeClip,
       t,
       localTime,
-      worldBones.get('head'),
-      offsetX,
-      offsetY,
-      drawScale
+      worldBones,
+      deformed
     );
 
     const pngBytes = await canvasToPngUint8Array(compCanvas);
@@ -786,6 +876,8 @@ export async function exportAnimationToHtmlRuntime(
     skinningMethod: ctx.skinningMethod,
     imageDataUrl,
     eyeBlink: ctx.eyeBlink ?? null,
+    subtitleConfig: ctx.subtitleConfig ?? null,
+    cameraFx: ctx.cameraFx ?? null,
     bones: ctx.bones.map((b) => ({
       id: b.id,
       parentId: b.parentId,
@@ -1280,6 +1372,89 @@ export async function exportAnimationToHtmlRuntime(
     fx.restore();
   }
 
+  function evalCam(phase, t, hb) {
+    const cf = DATA.cameraFx;
+    const cx = DATA.width * 0.5, cy = DATA.height * 0.5;
+    if (!cf || !cf.preset || cf.preset === 'none') return { ox: DATA.offsetX, oy: DATA.offsetY, sc: DATA.drawScale };
+    const p = Math.max(0, Math.min(1, phase)), sm = p * p * (3 - 2 * p), k = Math.max(0.2, Math.min(2, cf.intensity || 1));
+    let ax = cx, ay = cy;
+    if (cf.focusHead && hb) {
+      const hx = ((hb.head.x + hb.tail.x)*0.5)*DATA.drawScale + DATA.offsetX;
+      const hy = ((hb.head.y + hb.tail.y)*0.5)*DATA.drawScale + DATA.offsetY;
+      ax = cx + (hx - cx) * 0.72; ay = cy + (hy - cy) * 0.78;
+    }
+    let zoom = 1, dx = 0, dy = 0;
+    if (cf.preset === 'zoom_in') zoom = 1 + 0.16 * k * sm;
+    else if (cf.preset === 'zoom_out') zoom = 1 + 0.16 * k * (1 - sm);
+    else if (cf.preset === 'pan_lr') { zoom = 1 + 0.08 * k; dx = (0.5 - sm) * DATA.width * 0.095 * k; }
+    else if (cf.preset === 'shake') {
+      zoom = 1 + 0.045 * k;
+      const amp = Math.min(DATA.width, DATA.height) * 0.015 * k * (0.45 + 0.55 * Math.abs(Math.sin(p * Math.PI * 2)));
+      dx = (Math.sin(t * 41.3) * 0.65 + Math.cos(t * 67.1) * 0.35) * amp;
+      dy = (Math.cos(t * 47.9) * 0.65 + Math.sin(t * 73.7) * 0.35) * amp;
+    } else if (cf.preset === 'breathing') {
+      zoom = 1 + 0.03 * k * (0.5 + 0.5 * Math.sin(t * 1.65));
+      const amp = Math.min(DATA.width, DATA.height) * 0.012 * k;
+      dx = Math.sin(t * 1.45) * amp; dy = Math.cos(t * 1.15) * amp * 0.85;
+    }
+    return { sc: DATA.drawScale * zoom, ox: ax + (DATA.offsetX - ax) * zoom + dx, oy: ay + (DATA.offsetY - ay) * zoom + dy };
+  }
+
+  function drawSubtitleRuntime(t, hb, cam) {
+    const sub = DATA.subtitleConfig;
+    if (!sub || !sub.enabled) return;
+    const ls = DATA.clip.lipSync;
+    const raw = (sub.syncWithLipSync ? (ls && ls.scriptText ? ls.scriptText : sub.customText) : (sub.customText || (ls && ls.scriptText))) || '';
+    const words = raw.trim().split(/\\s+/).filter(Boolean);
+    if (!words.length) return;
+    const dur = Math.max(0.2, DATA.clip.duration || 2);
+    const prog = Math.max(0, Math.min(0.9999, Math.max(0, t - 0.06) / Math.max(0.25, dur - 0.14)));
+    const aIdx = Math.min(words.length - 1, Math.floor(prog * words.length));
+    const minS = Math.min(DATA.width, DATA.height), fs = sub.fontScale || 1;
+    const fontSize = Math.max(12, Math.round(minS * (sub.style === 'pop_caption' ? 0.056 : 0.042) * fs));
+    fx.save();
+    fx.font = (sub.style === 'pop_caption' ? '800 ' : '700 ') + fontSize + 'px system-ui, sans-serif';
+    fx.textBaseline = 'middle';
+    const text = words.join(' ');
+    const tw = Math.min(DATA.width * 0.86, fx.measureText(text).width);
+    const cx = DATA.width * 0.5;
+    if (sub.style === 'comic_bubble') {
+      const padX = fontSize * 0.8, padY = fontSize * 0.55;
+      const bw = Math.min(DATA.width * 0.65, tw + padX * 2), bh = fontSize * 1.4 + padY * 2;
+      const hx = hb ? ((hb.head.x + hb.tail.x)*0.5)*cam.sc + cam.ox : cx;
+      const hy = hb ? Math.min(hb.head.y, hb.tail.y)*cam.sc + cam.oy : DATA.height * 0.3;
+      const bx = Math.max(10, Math.min(DATA.width - bw - 10, sub.bubbleSide === 'left' ? hx - bw - 14 : hx + 14));
+      const by = Math.max(10, Math.min(DATA.height - bh - 18, hy - bh - 8));
+      fx.fillStyle = '#FFFDF8'; fx.strokeStyle = '#1E293B'; fx.lineWidth = 2;
+      fx.beginPath(); fx.roundRect ? fx.roundRect(bx, by, bw, bh, 14) : fx.rect(bx, by, bw, bh); fx.fill(); fx.stroke();
+      fx.fillStyle = '#1E293B'; fx.textAlign = 'center';
+      fx.fillText(text, bx + bw * 0.5, by + bh * 0.5, bw - padX);
+    } else if (sub.style === 'pop_caption') {
+      const chunk = words.slice(Math.floor(aIdx / 4) * 4, Math.floor(aIdx / 4) * 4 + 4);
+      const y = DATA.height * Math.max(0.14, Math.min(0.9, sub.positionY || 0.86));
+      const sp = fx.measureText(' ').width;
+      const totalW = chunk.reduce((a, w, i) => a + fx.measureText(w).width + (i ? sp : 0), 0);
+      let x = cx - totalW * 0.5;
+      chunk.forEach((w, i) => {
+        if (i) x += sp;
+        const ww = fx.measureText(w).width;
+        const isCur = Math.floor(aIdx / 4) * 4 + i === aIdx;
+        fx.lineWidth = Math.max(4, fontSize * 0.2); fx.strokeStyle = '#090D16'; fx.strokeText(w, x, y);
+        fx.fillStyle = isCur ? (sub.highlightColor || '#FBBF24') : '#FFFFFF'; fx.fillText(w, x, y);
+        x += ww;
+      });
+    } else {
+      const padX = fontSize * 0.75, padY = fontSize * 0.45;
+      const bw = Math.min(DATA.width * 0.9, tw + padX * 2), bh = fontSize * 1.35 + padY * 2;
+      const by = Math.max(8, Math.min(DATA.height - bh - 8, DATA.height * (sub.positionY || 0.87) - bh * 0.5));
+      fx.fillStyle = 'rgba(10,14,22,0.82)';
+      fx.beginPath(); fx.roundRect ? fx.roundRect(cx - bw*0.5, by, bw, bh, 8) : fx.rect(cx - bw*0.5, by, bw, bh); fx.fill();
+      fx.fillStyle = '#F8FAFC'; fx.textAlign = 'center';
+      fx.fillText(text, cx, by + bh * 0.5, bw - padX);
+    }
+    fx.restore();
+  }
+
   let playing = true, curTime = 0, lastTs = performance.now();
   toggleBtn.addEventListener('click', () => {
     playing = !playing;
@@ -1303,13 +1478,18 @@ export async function exportAnimationToHtmlRuntime(
       const pose = evalPose(curTime);
       const world = computeWorld(pose);
       deform(world);
+      const hb = world.get('head');
+      const phase = curTime / Math.max(0.1, DATA.clip.duration);
+      const cam = evalCam(phase, curTime, hb);
+      const prevOx = DATA.offsetX, prevOy = DATA.offsetY, prevSc = DATA.drawScale;
+      DATA.offsetX = cam.ox; DATA.offsetY = cam.oy; DATA.drawScale = cam.sc;
 
       gl.viewport(0, 0, DATA.width, DATA.height);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform2f(uRes, DATA.width, DATA.height);
-      gl.uniform2f(uOff, DATA.offsetX, DATA.offsetY);
-      gl.uniform1f(uSc, DATA.drawScale);
+      gl.uniform2f(uOff, cam.ox, cam.oy);
+      gl.uniform1f(uSc, cam.sc);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
       gl.bufferData(gl.ARRAY_BUFFER, deformed, gl.DYNAMIC_DRAW);
@@ -1323,7 +1503,7 @@ export async function exportAnimationToHtmlRuntime(
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
       gl.drawElements(gl.TRIANGLES, tris.length, use32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0);
 
-      drawExpr(world.get('head'), curTime / Math.max(0.1, DATA.clip.duration));
+      drawExpr(hb, phase);
       if (DATA.eyeBlink && DATA.eyeBlink.enabled) {
         const eb = DATA.eyeBlink, iv = Math.max(1.4, eb.interval || 3.1);
         const cyc = Math.floor(curTime / iv), inc = curTime - cyc * iv;
@@ -1331,11 +1511,10 @@ export async function exportAnimationToHtmlRuntime(
         const pulse = (u) => u <= 0 || u >= 0.205 ? 0 : u < 0.065 ? (u/0.065)**2*(3-2*(u/0.065)) : u < 0.1 ? 1 : 1 - ((u-0.1)/0.105)**2*(3-2*((u-0.1)/0.105));
         let cl = pulse(inc - Math.min(iv - 0.35, 0.55 + jit));
         if (eb.doubleBlink && cyc % 3 === 1) cl = Math.max(cl, pulse(inc - (Math.min(iv - 0.35, 0.55 + jit) + 0.27)) * 0.96);
-        const hb = world.get('head');
         if (hb && cl > 0.015) {
-          const sx = ((hb.head.x + hb.tail.x)*0.5)*DATA.drawScale + DATA.offsetX;
-          const sy = ((hb.head.y + hb.tail.y)*0.5)*DATA.drawScale + DATA.offsetY;
-          const L = Math.max(24, hb.length * DATA.drawScale), rot = hb.worldAngle + Math.PI * 0.5;
+          const sx = ((hb.head.x + hb.tail.x)*0.5)*cam.sc + cam.ox;
+          const sy = ((hb.head.y + hb.tail.y)*0.5)*cam.sc + cam.oy;
+          const L = Math.max(24, hb.length * cam.sc), rot = hb.worldAngle + Math.PI * 0.5;
           const es = eb.eyeScale || 1, sp = (eb.eyeSpacing || 0.21) * L, ey = (eb.eyeOffsetY ?? -0.02) * L;
           const rx = L*0.125*es, ry = L*0.115*es, sc = eb.skinColor || [242,205,182];
           const happy = eb.style === 'happy' || (eb.style === 'auto' && DATA.clip.expression === 'happy');
@@ -1361,7 +1540,9 @@ export async function exportAnimationToHtmlRuntime(
           fx.restore();
         }
       }
-      drawMouth(world.get('head'), curTime);
+      drawMouth(hb, curTime);
+      drawSubtitleRuntime(curTime, hb, cam);
+      DATA.offsetX = prevOx; DATA.offsetY = prevOy; DATA.drawScale = prevSc;
       requestAnimationFrame(frame);
     }
     requestAnimationFrame(frame);
@@ -1439,6 +1620,8 @@ export async function exportAnimationToRigJson(
     },
     eyeBlink: ctx.eyeBlink ?? null,
     stageConfig: ctx.stageConfig ?? null,
+    subtitleConfig: ctx.subtitleConfig ?? null,
+    cameraFx: ctx.cameraFx ?? null,
     animation: {
       scope: ctx.story ? 'story' : 'clip',
       name: exportClip.name,

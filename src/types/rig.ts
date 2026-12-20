@@ -233,6 +233,29 @@ export interface ExportSettings {
   includeSpriteMeta: boolean;
 }
 
+export type SubtitleStyle = 'subtitle_cinematic' | 'comic_bubble' | 'pop_caption';
+
+export interface SubtitleConfig {
+  enabled: boolean;
+  style: SubtitleStyle;
+  syncWithLipSync: boolean;
+  customText: string;
+  fontScale: number; // 0.7..1.5
+  positionY: number; // 0.12..0.92
+  bubbleSide: 'right' | 'left';
+  highlightColor: string;
+}
+
+export type CameraFxPreset = 'none' | 'zoom_in' | 'zoom_out' | 'pan_lr' | 'shake' | 'breathing';
+
+export interface CameraFxConfig {
+  preset: CameraFxPreset;
+  intensity: number; // 0.2..2.0
+  focusHead: boolean;
+}
+
+export type FacePickTarget = null | 'mouth' | 'eyes';
+
 export interface SerializedProject {
   version: 2;
   savedAt: string;
@@ -250,4 +273,6 @@ export interface SerializedProject {
   eyeBlink?: EyeBlinkConfig;
   storySegments?: StorySegment[];
   stageConfig?: StageConfig;
+  subtitleConfig?: SubtitleConfig;
+  cameraFx?: CameraFxConfig;
 }

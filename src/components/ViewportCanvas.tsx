@@ -10,11 +10,15 @@ import {
   Undo2,
   Redo2,
   Upload,
+  Crosshair,
+  X,
 } from 'lucide-react';
 import {
   Bone,
+  CameraFxConfig,
   ComputedBoneWorld,
   EyeBlinkConfig,
+  FacePickTarget,
   FacialExpression,
   IKChain,
   LipSyncConfig,
@@ -23,11 +27,17 @@ import {
   RigMesh,
   StageConfig,
   StudioMode,
+  SubtitleConfig,
   Vec2,
   ViewportOptions,
   Viseme,
   WeightBrushSettings,
 } from '../types/rig';
+import {
+  applyCameraToView,
+  drawDialogOverlay,
+  evaluateCameraTransform,
+} from '../engine/cinemaEffects';
 import { drawEyeBlink } from '../engine/eyeBlink';
 import { drawFacialExpression } from '../engine/expressionRenderer';
 import { drawLipSyncMouth } from '../engine/lipSync';
@@ -53,13 +63,21 @@ interface ViewportCanvasProps {
   brush: WeightBrushSettings;
   expression: FacialExpression;
   animationPhase: number;
+  globalTime: number;
   lipSync?: LipSyncConfig;
   activeViseme: { viseme: Viseme; openness: number };
   eyeBlink?: EyeBlinkConfig;
   blinkClosure: number;
   stageConfig: StageConfig;
   stageBgImageEl: HTMLImageElement | null;
+  subtitleConfig: SubtitleConfig;
+  dialogText: string;
+  dialogLocalTime: number;
+  dialogDuration: number;
+  dialogSpeechRate: number;
+  cameraFx: CameraFxConfig;
   eyedropperActive: boolean;
+  facePickTarget: FacePickTarget;
   isLoading: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -79,6 +97,8 @@ interface ViewportCanvasProps {
   onStartWeightStroke: () => void;
   onPaintWeight: (imgPos: Vec2) => void;
   onPickBgColor: (imgPos: Vec2) => void;
+  onPickFacePoint: (target: 'mouth' | 'eyes', imgPos: Vec2) => void;
+  onCancelFacePick: () => void;
   onDropFile: (file: File) => void;
 }
 
@@ -150,13 +170,21 @@ export function ViewportCanvas({
   brush,
   expression,
   animationPhase,
+  globalTime,
   lipSync,
   activeViseme,
   eyeBlink,
   blinkClosure,
   stageConfig,
   stageBgImageEl,
+  subtitleConfig,
+  dialogText,
+  dialogLocalTime,
+  dialogDuration,
+  dialogSpeechRate,
+  cameraFx,
   eyedropperActive,
+  facePickTarget,
   isLoading,
   canUndo,
   canRedo,
@@ -176,6 +204,8 @@ export function ViewportCanvas({
   onStartWeightStroke,
   onPaintWeight,
   onPickBgColor,
+  onPickFacePoint,
+  onCancelFacePick,
   onDropFile,
 }: ViewportCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -209,6 +239,9 @@ export function ViewportCanvas({
       if (e.code === 'Space' && (e.target as HTMLElement)?.tagName !== 'INPUT') {
         spaceDownRef.current = true;
       }
+      if (e.key === 'Escape' && facePickTarget) {
+        onCancelFacePick();
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
@@ -221,7 +254,7 @@ export function ViewportCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, []);
+  }, [facePickTarget, onCancelFacePick]);
 
   useEffect(() => {
     if (!glCanvasRef.current) return;
@@ -281,14 +314,54 @@ export function ViewportCanvas({
       ovCanvas.height = targetH;
     }
 
-    // 0. Stage backdrop behind WebGL character (in animate mode when aspect ratio or backdrop is active)
+    // 0. Stage frame & Cinematic Camera FX calculation
     const bgCtx = bgCanvas.getContext('2d');
     const stageFrame = computeViewportStageFrame(size.width, size.height, image, camera, stageConfig);
+    const dialogFrame = stageFrame.active
+      ? { x: stageFrame.x, y: stageFrame.y, width: stageFrame.width, height: stageFrame.height }
+      : {
+          x: Math.max(16, size.width * 0.1),
+          y: Math.max(16, size.height * 0.06),
+          width: Math.max(220, size.width * 0.8),
+          height: Math.max(220, size.height * 0.84),
+        };
+
+    const headWorld = worldBones.get('head');
+    const headBaseScreen = headWorld
+      ? {
+          x: ((headWorld.head.x + headWorld.tail.x) * 0.5) * camera.scale + camera.offsetX,
+          y: ((headWorld.head.y + headWorld.tail.y) * 0.5) * camera.scale + camera.offsetY,
+        }
+      : null;
+
+    // Keep camera steady while user is actively clicking to position mouth/eyes
+    const camFx =
+      mode === 'animate' && !facePickTarget
+        ? evaluateCameraTransform(cameraFx, animationPhase, globalTime, dialogFrame, headBaseScreen)
+        : { zoom: 1, dx: 0, dy: 0, anchorX: size.width * 0.5, anchorY: size.height * 0.5, active: false };
+    const renderCam = applyCameraToView(camera.offsetX, camera.offsetY, camera.scale, camFx);
+
+    const renderImgToScreen = (ix: number, iy: number): Vec2 => ({
+      x: ix * renderCam.scale + renderCam.offsetX,
+      y: iy * renderCam.scale + renderCam.offsetY,
+    });
+
     if (bgCtx) {
       bgCtx.save();
       bgCtx.scale(dpr, dpr);
       bgCtx.clearRect(0, 0, size.width, size.height);
       if (mode === 'animate' && stageFrame.active) {
+        bgCtx.save();
+        bgCtx.beginPath();
+        bgCtx.rect(stageFrame.x, stageFrame.y, stageFrame.width, stageFrame.height);
+        bgCtx.clip();
+        if (camFx.active) {
+          // Subtle parallax camera motion on backdrop
+          const bgZoom = 1 + (camFx.zoom - 1) * 0.72;
+          bgCtx.translate(camFx.anchorX + camFx.dx * 0.65, camFx.anchorY + camFx.dy * 0.65);
+          bgCtx.scale(bgZoom, bgZoom);
+          bgCtx.translate(-camFx.anchorX, -camFx.anchorY);
+        }
         drawStageBackground(
           bgCtx,
           stageFrame.x,
@@ -298,6 +371,7 @@ export function ViewportCanvas({
           stageConfig,
           stageBgImageEl
         );
+        bgCtx.restore();
       }
       bgCtx.restore();
     }
@@ -311,9 +385,9 @@ export function ViewportCanvas({
           rendererRef.current.render(
             mesh,
             onionPrevVerts,
-            camera.offsetX,
-            camera.offsetY,
-            camera.scale,
+            renderCam.offsetX,
+            renderCam.offsetY,
+            renderCam.scale,
             dpr,
             { clear: false, tint: [0.96, 0.25, 0.37, 0.28], tintMix: 0.55 }
           );
@@ -322,9 +396,9 @@ export function ViewportCanvas({
           rendererRef.current.render(
             mesh,
             onionNextVerts,
-            camera.offsetX,
-            camera.offsetY,
-            camera.scale,
+            renderCam.offsetX,
+            renderCam.offsetY,
+            renderCam.scale,
             dpr,
             { clear: false, tint: [0.06, 0.73, 0.51, 0.24], tintMix: 0.55 }
           );
@@ -334,9 +408,9 @@ export function ViewportCanvas({
       rendererRef.current.render(
         mesh,
         deformedVerts,
-        camera.offsetX,
-        camera.offsetY,
-        camera.scale,
+        renderCam.offsetX,
+        renderCam.offsetY,
+        renderCam.scale,
         dpr,
         { clear: false }
       );
@@ -406,42 +480,59 @@ export function ViewportCanvas({
       }
     }
 
-    // Live facial emotion accents, natural eye-blink, & head-tracked lip-sync mouth
+    // Live facial emotion accents, natural eye-blink, head-tracked lip-sync mouth, & dialog overlay
     if (mode === 'animate') {
       if (eyeBlink?.enabled && blinkClosure > 0.015) {
         drawEyeBlink(
           ctx,
-          worldBones.get('head'),
+          headWorld,
           eyeBlink,
           blinkClosure,
           expression,
-          camera.offsetX,
-          camera.offsetY,
-          camera.scale
+          renderCam.offsetX,
+          renderCam.offsetY,
+          renderCam.scale
         );
       }
       if (expression !== 'neutral') {
         drawFacialExpression(
           ctx,
-          worldBones.get('head'),
+          headWorld,
           expression,
           animationPhase,
-          camera.offsetX,
-          camera.offsetY,
-          camera.scale
+          renderCam.offsetX,
+          renderCam.offsetY,
+          renderCam.scale
         );
       }
       if (lipSync?.enabled) {
         drawLipSyncMouth(
           ctx,
-          worldBones.get('head'),
+          headWorld,
           lipSync,
           activeViseme.viseme,
           activeViseme.openness,
           expression,
-          camera.offsetX,
-          camera.offsetY,
-          camera.scale
+          renderCam.offsetX,
+          renderCam.offsetY,
+          renderCam.scale
+        );
+      }
+
+      // Synced Subtitle / Comic Speech Bubble / Pop Caption
+      if (subtitleConfig.enabled) {
+        drawDialogOverlay(
+          ctx,
+          dialogFrame,
+          subtitleConfig,
+          dialogText,
+          dialogLocalTime,
+          dialogDuration,
+          dialogSpeechRate,
+          headWorld,
+          renderCam.offsetX,
+          renderCam.offsetY,
+          renderCam.scale
         );
       }
 
@@ -474,14 +565,14 @@ export function ViewportCanvas({
     }
 
     // Bones overlay
-    if (viewport.showBones && mode !== 'mesh') {
+    if (viewport.showBones && mode !== 'mesh' && !facePickTarget) {
       for (const bone of bones) {
         if (!bone.visible) continue;
         const wb = mode === 'rig' ? { head: bone.head, tail: bone.tail } : worldBones.get(bone.id);
         if (!wb) continue;
 
-        const h = imageToScreen(wb.head.x, wb.head.y);
-        const t = imageToScreen(wb.tail.x, wb.tail.y);
+        const h = renderImgToScreen(wb.head.x, wb.head.y);
+        const t = renderImgToScreen(wb.tail.x, wb.tail.y);
         const dx = t.x - h.x;
         const dy = t.y - h.y;
         const len = Math.hypot(dx, dy);
@@ -538,7 +629,7 @@ export function ViewportCanvas({
     }
 
     // IK Target Diamonds
-    if (viewport.showIK && (mode === 'animate' || mode === 'rig')) {
+    if (viewport.showIK && (mode === 'animate' || mode === 'rig') && !facePickTarget) {
       for (const chain of ikChains) {
         if (!chain.enabled) continue;
         const endPos =
@@ -547,18 +638,18 @@ export function ViewportCanvas({
             : getIKHandleWorldPos(chain, worldBones);
         if (!endPos) continue;
 
-        const p = imageToScreen(endPos.x, endPos.y);
+        const p = renderImgToScreen(endPos.x, endPos.y);
         const isSel = selectedIKId === chain.id;
         const isDraggingThis = dragRef.current.type === 'ik' && dragRef.current.ikId === chain.id;
 
         if (isDraggingThis && dragRef.current.type === 'ik') {
           const rootBone = worldBones.get(chain.boneIds[0]);
-          const targetScreen = imageToScreen(
+          const targetScreen = renderImgToScreen(
             dragRef.current.targetPos.x,
             dragRef.current.targetPos.y
           );
           if (rootBone) {
-            const rp = imageToScreen(rootBone.head.x, rootBone.head.y);
+            const rp = renderImgToScreen(rootBone.head.x, rootBone.head.y);
             ctx.save();
             ctx.setLineDash([4, 4]);
             ctx.beginPath();
@@ -610,6 +701,67 @@ export function ViewportCanvas({
       ctx.restore();
     }
 
+    // Interactive face-point alignment reticle (Mouth / Symmetric Eyes click-to-position)
+    if (facePickTarget && cursorScreen) {
+      ctx.save();
+      const accent = facePickTarget === 'mouth' ? '#F472B6' : '#38BDF8';
+      const drawReticle = (rx: number, ry: number, r: number) => {
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(rx, ry, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(rx - r - 6, ry);
+        ctx.lineTo(rx - r + 4, ry);
+        ctx.moveTo(rx + r - 4, ry);
+        ctx.lineTo(rx + r + 6, ry);
+        ctx.moveTo(rx, ry - r - 6);
+        ctx.lineTo(rx, ry - r + 4);
+        ctx.moveTo(rx, ry + r - 4);
+        ctx.lineTo(rx, ry + r + 6);
+        ctx.stroke();
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      };
+
+      if (facePickTarget === 'mouth') {
+        drawReticle(cursorScreen.x, cursorScreen.y, 11);
+      } else if (headWorld) {
+        // Mirror across head centerline so user sees both left & right eye positions live
+        const ip = screenToImage(cursorScreen.x, cursorScreen.y);
+        const midX = (headWorld.head.x + headWorld.tail.x) * 0.5;
+        const midY = (headWorld.head.y + headWorld.tail.y) * 0.5;
+        const rot = headWorld.worldAngle + Math.PI * 0.5;
+        const cosR = Math.cos(rot);
+        const sinR = Math.sin(rot);
+        const vx = ip.x - midX;
+        const vy = ip.y - midY;
+        const lx = vx * cosR + vy * sinR;
+        const ly = -vx * sinR + vy * cosR;
+        const mirrorImgX = midX - lx * cosR - ly * sinR;
+        const mirrorImgY = midY - lx * sinR + ly * cosR;
+        const ms = imageToScreen(mirrorImgX, mirrorImgY);
+
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(cursorScreen.x, cursorScreen.y);
+        ctx.lineTo(ms.x, ms.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        drawReticle(cursorScreen.x, cursorScreen.y, 11);
+        drawReticle(ms.x, ms.y, 11);
+      } else {
+        drawReticle(cursorScreen.x, cursorScreen.y, 11);
+      }
+      ctx.restore();
+    }
+
     // Live angle HUD while dragging FK bone
     if (dragRef.current.type === 'fk' && cursorScreen) {
       const deg = Math.round(((pose.rotations[dragRef.current.boneId] ?? 0) * 180) / Math.PI);
@@ -644,12 +796,20 @@ export function ViewportCanvas({
     brush,
     expression,
     animationPhase,
+    globalTime,
     lipSync,
     activeViseme,
     eyeBlink,
     blinkClosure,
     stageConfig,
     stageBgImageEl,
+    subtitleConfig,
+    dialogText,
+    dialogLocalTime,
+    dialogDuration,
+    dialogSpeechRate,
+    cameraFx,
+    facePickTarget,
     image,
     cursorScreen,
   ]);
@@ -677,6 +837,12 @@ export function ViewportCanvas({
     }
 
     if (e.button !== 0) return;
+
+    // Direct canvas click-to-position for Mouth or Eyes
+    if (facePickTarget) {
+      onPickFacePoint(facePickTarget, ip);
+      return;
+    }
 
     if (mode === 'mesh') {
       if (eyedropperActive) {
@@ -888,7 +1054,7 @@ export function ViewportCanvas({
   };
 
   const cursorClass =
-    mode === 'mesh' && eyedropperActive
+    facePickTarget || (mode === 'mesh' && eyedropperActive)
       ? 'cursor-crosshair'
       : mode === 'weight'
         ? 'cursor-none'
@@ -914,6 +1080,32 @@ export function ViewportCanvas({
       <canvas ref={bgCanvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
       <canvas ref={glCanvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
       <canvas ref={overlayCanvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
+
+      {facePickTarget && (
+        <div
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3.5 py-2 bg-[#171C28]/95 border border-[#3B82F6] rounded-md shadow-lg text-xs text-[#F1F5F9]"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <Crosshair
+            className={`w-3.5 h-3.5 shrink-0 ${
+              facePickTarget === 'mouth' ? 'text-[#F472B6]' : 'text-[#38BDF8]'
+            }`}
+          />
+          <span>
+            {facePickTarget === 'mouth'
+              ? 'Klik langsung posisi mulut di wajah karakter'
+              : 'Klik salah satu mata di wajah karakter (otomatis simetris kiri-kanan)'}
+          </span>
+          <button
+            type="button"
+            onClick={onCancelFacePick}
+            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded bg-[#1F2636] text-[#CBD5E1] hover:text-white border border-[#273043]"
+          >
+            <X className="w-3 h-3" />
+            <span>Batal</span>
+          </button>
+        </div>
+      )}
 
       {isLoading && (
         <div className="absolute inset-0 bg-[#0B0E14]/75 flex items-center justify-center z-20">

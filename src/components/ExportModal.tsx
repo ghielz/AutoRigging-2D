@@ -13,6 +13,7 @@ import {
 import {
   AnimationClip,
   Bone,
+  CameraFxConfig,
   ExportFormat,
   ExportSettings,
   EyeBlinkConfig,
@@ -21,6 +22,7 @@ import {
   RigMesh,
   SkinningMethod,
   StageConfig,
+  SubtitleConfig,
   TimelineMode,
 } from '../types/rig';
 import {
@@ -51,6 +53,8 @@ interface ExportModalProps {
   eyeBlink: EyeBlinkConfig;
   stageConfig: StageConfig;
   stageBgImageEl: HTMLImageElement | null;
+  subtitleConfig: SubtitleConfig;
+  cameraFx: CameraFxConfig;
   audioBuffer?: AudioBuffer | null;
   onExportComplete: (message: string) => void;
 }
@@ -86,6 +90,8 @@ export function ExportModal({
   eyeBlink,
   stageConfig,
   stageBgImageEl,
+  subtitleConfig,
+  cameraFx,
   audioBuffer,
   onExportComplete,
 }: ExportModalProps) {
@@ -162,6 +168,8 @@ export function ExportModal({
         eyeBlink,
         stageConfig: { ...stageConfig, aspectRatio: effectiveSettings.aspectRatio },
         stageBgImageEl,
+        subtitleConfig,
+        cameraFx,
         audioBuffer,
       };
 

@@ -141,5 +141,7 @@ export async function readProjectFile(file: File): Promise<SerializedProject> {
     eyeBlink: parsed.eyeBlink,
     storySegments: parsed.storySegments,
     stageConfig: parsed.stageConfig,
+    subtitleConfig: parsed.subtitleConfig,
+    cameraFx: parsed.cameraFx,
   };
 }

@@ -4,8 +4,10 @@ import {
   BgRemovalConfig,
   Bone,
   BonePhysicsConfig,
+  CameraFxConfig,
   EasingType,
   EyeBlinkConfig,
+  FacePickTarget,
   FacialExpression,
   IKChain,
   LipSyncConfig,
@@ -19,6 +21,7 @@ import {
   StageConfig,
   StorySegment,
   StudioMode,
+  SubtitleConfig,
   TimelineMode,
   Vec2,
   VertexWeight,
@@ -74,6 +77,10 @@ import {
   resolveStoryTimeline,
 } from './engine/storySequencer';
 import { createDefaultStageConfig } from './engine/stageRenderer';
+import {
+  createDefaultCameraFxConfig,
+  createDefaultSubtitleConfig,
+} from './engine/cinemaEffects';
 import {
   clearAutosaveProject,
   downloadProjectFile,
@@ -228,6 +235,11 @@ export default function App() {
 
   const [stageConfig, setStageConfig] = useState<StageConfig>(() => createDefaultStageConfig());
   const [stageBgImageEl, setStageBgImageEl] = useState<HTMLImageElement | null>(null);
+  const [subtitleConfig, setSubtitleConfig] = useState<SubtitleConfig>(() =>
+    createDefaultSubtitleConfig()
+  );
+  const [cameraFx, setCameraFx] = useState<CameraFxConfig>(() => createDefaultCameraFxConfig());
+  const [facePickTarget, setFacePickTarget] = useState<FacePickTarget>(null);
 
   const physicsSimRef = useRef(new BonePhysicsSimulator());
   const toastTimerRef = useRef<number | null>(null);
@@ -350,6 +362,9 @@ export default function App() {
             : [{ id: `seg_${Date.now().toString(36)}`, clipId: proj.clip.id, transitionDuration: 0.18 }]
         );
         setStageConfig(proj.stageConfig ?? createDefaultStageConfig());
+        setSubtitleConfig(proj.subtitleConfig ?? createDefaultSubtitleConfig());
+        setCameraFx(proj.cameraFx ?? createDefaultCameraFxConfig());
+        setFacePickTarget(null);
         setTimelineMode('clip');
         setCurrentTime(0);
         setSelectedBoneId(proj.bones[0]?.id ?? null);
@@ -473,6 +488,8 @@ export default function App() {
       eyeBlink,
       storySegments,
       stageConfig,
+      subtitleConfig,
+      cameraFx,
     };
   }, [
     processedImage,
@@ -488,6 +505,8 @@ export default function App() {
     eyeBlink,
     storySegments,
     stageConfig,
+    subtitleConfig,
+    cameraFx,
   ]);
 
   // Keep active clip edits synchronized inside the clips list
@@ -1616,6 +1635,78 @@ export default function App() {
     showToast('Gambar latar panggung dihapus.');
   };
 
+  const handleUpdateSubtitleConfig = (partial: Partial<SubtitleConfig>) => {
+    setSubtitleConfig((prev) => ({ ...prev, ...partial }));
+  };
+
+  const handleUpdateCameraFx = (partial: Partial<CameraFxConfig>) => {
+    setCameraFx((prev) => ({ ...prev, ...partial }));
+  };
+
+  const handleToggleFacePick = (target: 'mouth' | 'eyes') => {
+    setFacePickTarget((prev) => {
+      const next = prev === target ? null : target;
+      if (next) {
+        setMode('animate');
+        setIsPlaying(false);
+        showToast(
+          next === 'mouth'
+            ? 'Klik langsung posisi mulut pada karakter di kanvas.'
+            : 'Klik salah satu mata pada karakter di kanvas.'
+        );
+      }
+      return next;
+    });
+  };
+
+  const handlePickFacePoint = (target: 'mouth' | 'eyes', imgPos: Vec2) => {
+    const headWorld = worldBones.get('head');
+    const headRest = bones.find((b) => b.id === 'head');
+    if (!headWorld || headWorld.length < 10) {
+      setFacePickTarget(null);
+      showToast('Tulang kepala tidak ditemukan. Jalankan Auto-Rig terlebih dahulu.');
+      return;
+    }
+
+    const midX = (headWorld.head.x + headWorld.tail.x) * 0.5;
+    const midY = (headWorld.head.y + headWorld.tail.y) * 0.5;
+    const rot = headWorld.worldAngle + Math.PI * 0.5;
+    const cosR = Math.cos(rot);
+    const sinR = Math.sin(rot);
+    const vx = imgPos.x - midX;
+    const vy = imgPos.y - midY;
+    const localX = (vx * cosR + vy * sinR) / headWorld.length;
+    const localY = (-vx * sinR + vy * cosR) / headWorld.length;
+
+    if (target === 'mouth') {
+      const nextX = Math.max(-0.22, Math.min(0.22, Number(localX.toFixed(3))));
+      const nextY = Math.max(0.06, Math.min(0.48, Number(localY.toFixed(3))));
+      const skin = sampleMouthSkinColor(processedImage, headRest, nextX, nextY);
+      handleUpdateLipSync({
+        enabled: true,
+        mouthOffsetX: nextX,
+        mouthOffsetY: nextY,
+        skinColor: skin,
+      });
+      setFacePickTarget(null);
+      showToast('Posisi mulut & warna kulit otomatis diperbarui dari klik kanvas.');
+    } else {
+      const nextY = Math.max(-0.26, Math.min(0.16, Number(localY.toFixed(3))));
+      const nextSpacing = Math.max(0.1, Math.min(0.36, Number(Math.abs(localX).toFixed(3))));
+      const skin = sampleEyeSkinColor(processedImage, headRest, nextY, nextSpacing);
+      setEyeBlink((prev) => ({
+        ...prev,
+        enabled: true,
+        eyeOffsetY: nextY,
+        eyeSpacing: nextSpacing,
+        skinColor: skin,
+      }));
+      setFacePickTarget(null);
+      handleTestBlink();
+      showToast('Posisi mata kiri-kanan & warna kelopak diperbarui dari klik kanvas.');
+    }
+  };
+
   const handleDeleteSelectedKeyframe = () => {
     if (!selectedKeyframeId || clip.keyframes.length <= 1) return;
     pushHistory();
@@ -1659,6 +1750,7 @@ export default function App() {
   const handleModeChange = (nextMode: StudioMode) => {
     setMode(nextMode);
     setEyedropperActive(false);
+    setFacePickTarget(null);
     if (nextMode !== 'animate' && isPlaying) {
       setIsPlaying(false);
     }
@@ -1766,13 +1858,25 @@ export default function App() {
             brush={brush}
             expression={displayClip.expression}
             animationPhase={displayLocalTime / Math.max(0.1, displayClip.duration)}
+            globalTime={currentTime}
             lipSync={activeLipSync}
             activeViseme={activeVisemeState}
             eyeBlink={eyeBlink}
             blinkClosure={activeBlinkClosure}
             stageConfig={stageConfig}
             stageBgImageEl={stageBgImageEl}
+            subtitleConfig={subtitleConfig}
+            dialogText={
+              subtitleConfig.syncWithLipSync
+                ? activeLipSync.scriptText.trim() || subtitleConfig.customText
+                : subtitleConfig.customText || activeLipSync.scriptText
+            }
+            dialogLocalTime={displayLocalTime}
+            dialogDuration={displayClip.duration}
+            dialogSpeechRate={activeLipSync.speechRate}
+            cameraFx={cameraFx}
             eyedropperActive={eyedropperActive}
+            facePickTarget={facePickTarget}
             isLoading={isLoading}
             canUndo={past.length > 0}
             canRedo={future.length > 0}
@@ -1792,6 +1896,8 @@ export default function App() {
             onStartWeightStroke={pushHistory}
             onPaintWeight={handlePaintWeight}
             onPickBgColor={handlePickBgColor}
+            onPickFacePoint={handlePickFacePoint}
+            onCancelFacePick={() => setFacePickTarget(null)}
             onDropFile={handleUploadFile}
           />
         </div>
@@ -1817,6 +1923,9 @@ export default function App() {
           micActive={micActive}
           eyeBlink={eyeBlink}
           stageConfig={stageConfig}
+          subtitleConfig={subtitleConfig}
+          cameraFx={cameraFx}
+          facePickTarget={facePickTarget}
           currentTime={currentTime}
           selectedKeyframeId={selectedKeyframeId}
           onUploadFile={handleUploadFile}
@@ -1895,6 +2004,9 @@ export default function App() {
           onUpdateStageConfig={handleUpdateStageConfig}
           onUploadStageBgImage={handleUploadStageBgImage}
           onClearStageBgImage={handleClearStageBgImage}
+          onUpdateSubtitleConfig={handleUpdateSubtitleConfig}
+          onUpdateCameraFx={handleUpdateCameraFx}
+          onToggleFacePick={handleToggleFacePick}
           onChangeSelectedKeyframeEasing={handleChangeSelectedKeyframeEasing}
           onApplyPreset={handleApplyPreset}
         />
@@ -1962,6 +2074,8 @@ export default function App() {
           eyeBlink={eyeBlink}
           stageConfig={stageConfig}
           stageBgImageEl={stageBgImageEl}
+          subtitleConfig={subtitleConfig}
+          cameraFx={cameraFx}
           audioBuffer={lipSyncAudioBufferRef.current}
           onExportComplete={(msg) => showToast(msg)}
         />

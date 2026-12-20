@@ -20,15 +20,20 @@ import {
   MessageSquareText,
   Eye,
   Monitor,
+  Crosshair,
+  Captions,
+  Video,
 } from 'lucide-react';
 import {
   AnimationClip,
   BgRemovalConfig,
   Bone,
   BonePhysicsConfig,
+  CameraFxConfig,
   EasingType,
   EyeBlinkConfig,
   EyeBlinkStyle,
+  FacePickTarget,
   FacialExpression,
   IKChain,
   LipSyncConfig,
@@ -41,9 +46,15 @@ import {
   SkinningMethod,
   StageConfig,
   StudioMode,
+  SubtitleConfig,
   Viseme,
   WeightBrushSettings,
 } from '../types/rig';
+import {
+  CAMERA_FX_OPTIONS,
+  SUBTITLE_HIGHLIGHT_SWATCHES,
+  SUBTITLE_STYLE_OPTIONS,
+} from '../engine/cinemaEffects';
 import { EXPRESSION_LABELS } from '../engine/expressionRenderer';
 import { MOUTH_STYLE_OPTIONS } from '../engine/lipSync';
 import { DEFAULT_BONE_PHYSICS } from '../engine/physics';
@@ -71,6 +82,9 @@ interface RightInspectorProps {
   micActive: boolean;
   eyeBlink: EyeBlinkConfig;
   stageConfig: StageConfig;
+  subtitleConfig: SubtitleConfig;
+  cameraFx: CameraFxConfig;
+  facePickTarget: FacePickTarget;
   currentTime: number;
   selectedKeyframeId: string | null;
   onUploadFile: (file: File) => void;
@@ -114,6 +128,9 @@ interface RightInspectorProps {
   onUpdateStageConfig: (next: Partial<StageConfig>) => void;
   onUploadStageBgImage: (file: File) => void;
   onClearStageBgImage: () => void;
+  onUpdateSubtitleConfig: (next: Partial<SubtitleConfig>) => void;
+  onUpdateCameraFx: (next: Partial<CameraFxConfig>) => void;
+  onToggleFacePick: (target: 'mouth' | 'eyes') => void;
   onChangeSelectedKeyframeEasing: (easing: EasingType) => void;
   onApplyPreset: (presetId: string) => void;
 }
@@ -157,6 +174,9 @@ export function RightInspector({
   micActive,
   eyeBlink,
   stageConfig,
+  subtitleConfig,
+  cameraFx,
+  facePickTarget,
   selectedKeyframeId,
   onUploadFile,
   onLoadSample,
@@ -199,6 +219,9 @@ export function RightInspector({
   onUpdateStageConfig,
   onUploadStageBgImage,
   onClearStageBgImage,
+  onUpdateSubtitleConfig,
+  onUpdateCameraFx,
+  onToggleFacePick,
   onChangeSelectedKeyframeEasing,
   onApplyPreset,
 }: RightInspectorProps) {
@@ -1083,6 +1106,22 @@ export function RightInspector({
 
                 {/* Mouth Position & Scale Calibration */}
                 <div className="pt-2 border-t border-[#273043]/70 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => onToggleFacePick('mouth')}
+                    className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${
+                      facePickTarget === 'mouth'
+                        ? 'bg-[#F472B6]/20 border-[#F472B6] text-[#FBCFE8]'
+                        : 'bg-[#1F2636] border-[#273043] text-[#CBD5E1] hover:text-white'
+                    }`}
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    <span>
+                      {facePickTarget === 'mouth'
+                        ? 'Klik Mulut di Kanvas...'
+                        : 'Klik Posisi Mulut di Kanvas'}
+                    </span>
+                  </button>
                   <div>
                     <div className="flex justify-between text-[11px] mb-0.5">
                       <span className="text-[#94A3B8]">Posisi Mulut (Y)</span>
@@ -1228,6 +1267,23 @@ export function RightInspector({
                     className="w-full studio-slider"
                   />
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => onToggleFacePick('eyes')}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${
+                    facePickTarget === 'eyes'
+                      ? 'bg-[#38BDF8]/20 border-[#38BDF8] text-[#BAE6FD]'
+                      : 'bg-[#1F2636] border-[#273043] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>
+                    {facePickTarget === 'eyes'
+                      ? 'Klik Salah Satu Mata di Kanvas...'
+                      : 'Klik Posisi Mata di Kanvas'}
+                  </span>
+                </button>
 
                 <div className="grid grid-cols-2 gap-2">
                   <div>
@@ -1444,6 +1500,209 @@ export function RightInspector({
                     className="w-full studio-slider"
                   />
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* Subtitle & Balon Dialog Section */}
+          <div className="pt-3 border-t border-[#273043] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold text-[#F1F5F9] inline-flex items-center gap-1.5">
+                <Captions className="w-3.5 h-3.5 text-[#FBBF24]" />
+                <span>Subtitle &amp; Balon Dialog</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => onUpdateSubtitleConfig({ enabled: !subtitleConfig.enabled })}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                  subtitleConfig.enabled
+                    ? 'bg-[#FBBF24]/20 text-[#FBBF24]'
+                    : 'bg-[#11151E] text-[#64748B]'
+                }`}
+              >
+                {subtitleConfig.enabled ? 'Aktif' : 'Mati'}
+              </button>
+            </div>
+
+            {subtitleConfig.enabled && (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-3 gap-1 p-1 bg-[#11151E] rounded-md">
+                  {SUBTITLE_STYLE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onUpdateSubtitleConfig({ style: opt.id })}
+                      className={`py-1 text-[11px] font-medium rounded transition-colors truncate ${
+                        subtitleConfig.style === opt.id
+                          ? 'bg-[#1F2636] text-[#F1F5F9]'
+                          : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="flex items-center gap-1.5 text-[11px] text-[#CBD5E1] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={subtitleConfig.syncWithLipSync}
+                    onChange={(e) =>
+                      onUpdateSubtitleConfig({ syncWithLipSync: e.target.checked })
+                    }
+                    className="accent-[#FBBF24]"
+                  />
+                  <span>Sinkron otomatis dengan teks Lip-Sync</span>
+                </label>
+
+                {!subtitleConfig.syncWithLipSync && (
+                  <textarea
+                    rows={2}
+                    value={subtitleConfig.customText}
+                    onChange={(e) => onUpdateSubtitleConfig({ customText: e.target.value })}
+                    placeholder="Ketik teks subtitle atau balon ucapan..."
+                    className="w-full px-2.5 py-1.5 text-xs bg-[#11151E] border border-[#273043] rounded-md text-[#F1F5F9] placeholder-[#64748B] focus:outline-none focus:border-[#3B82F6] resize-none"
+                  />
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="flex justify-between text-[11px] mb-0.5">
+                      <span className="text-[#94A3B8]">Ukuran Teks</span>
+                      <span className="font-mono tabular-nums text-[#F1F5F9]">
+                        {Math.round(subtitleConfig.fontScale * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={70}
+                      max={150}
+                      value={Math.round(subtitleConfig.fontScale * 100)}
+                      onChange={(e) =>
+                        onUpdateSubtitleConfig({ fontScale: Number(e.target.value) / 100 })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+                  {subtitleConfig.style === 'comic_bubble' ? (
+                    <div>
+                      <div className="text-[11px] text-[#94A3B8] mb-0.5">Sisi Balon</div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {(['left', 'right'] as const).map((side) => (
+                          <button
+                            key={side}
+                            type="button"
+                            onClick={() => onUpdateSubtitleConfig({ bubbleSide: side })}
+                            className={`py-1 text-[11px] font-medium rounded border transition-colors ${
+                              subtitleConfig.bubbleSide === side
+                                ? 'bg-[#FBBF24]/20 border-[#FBBF24] text-[#FDE68A]'
+                                : 'bg-[#11151E] border-[#273043] text-[#94A3B8]'
+                            }`}
+                          >
+                            {side === 'left' ? 'Kiri' : 'Kanan'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <div className="flex justify-between text-[11px] mb-0.5">
+                        <span className="text-[#94A3B8]">Posisi Y</span>
+                        <span className="font-mono tabular-nums text-[#F1F5F9]">
+                          {Math.round(subtitleConfig.positionY * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={14}
+                        max={92}
+                        value={Math.round(subtitleConfig.positionY * 100)}
+                        onChange={(e) =>
+                          onUpdateSubtitleConfig({ positionY: Number(e.target.value) / 100 })
+                        }
+                        className="w-full studio-slider"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {subtitleConfig.style !== 'comic_bubble' && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#94A3B8]">Warna Kata Aktif</span>
+                    <div className="flex items-center gap-1.5">
+                      {SUBTITLE_HIGHLIGHT_SWATCHES.map((sw) => (
+                        <button
+                          key={sw.color}
+                          type="button"
+                          title={sw.label}
+                          onClick={() => onUpdateSubtitleConfig({ highlightColor: sw.color })}
+                          className={`w-5 h-5 rounded border transition-all ${
+                            subtitleConfig.highlightColor === sw.color
+                              ? 'border-white scale-110'
+                              : 'border-[#273043] opacity-75 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: sw.color }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Efek Kamera Sinematik Section */}
+          <div className="pt-3 border-t border-[#273043] space-y-2.5">
+            <h3 className="text-xs font-semibold text-[#F1F5F9] inline-flex items-center gap-1.5">
+              <Video className="w-3.5 h-3.5 text-[#34D399]" />
+              <span>Efek Kamera Sinematik</span>
+            </h3>
+            <div className="grid grid-cols-3 gap-1">
+              {CAMERA_FX_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateCameraFx({ preset: opt.id })}
+                  className={`py-1.5 px-1 text-[11px] font-medium rounded border transition-colors truncate ${
+                    cameraFx.preset === opt.id
+                      ? 'bg-[#10B981]/20 border-[#10B981] text-[#A7F3D0]'
+                      : 'bg-[#11151E] border-[#273043] text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {cameraFx.preset !== 'none' && (
+              <div className="space-y-2 pt-0.5">
+                <div>
+                  <div className="flex justify-between text-[11px] mb-0.5">
+                    <span className="text-[#94A3B8]">Intensitas Kamera</span>
+                    <span className="font-mono tabular-nums text-[#F1F5F9]">
+                      {Math.round(cameraFx.intensity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={25}
+                    max={200}
+                    step={5}
+                    value={Math.round(cameraFx.intensity * 100)}
+                    onChange={(e) =>
+                      onUpdateCameraFx({ intensity: Number(e.target.value) / 100 })
+                    }
+                    className="w-full studio-slider"
+                  />
+                </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#CBD5E1] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cameraFx.focusHead}
+                    onChange={(e) => onUpdateCameraFx({ focusHead: e.target.checked })}
+                    className="accent-[#10B981]"
+                  />
+                  <span>Fokus zoom ke area wajah</span>
+                </label>
               </div>
             )}
           </div>
